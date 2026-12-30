@@ -267,6 +267,23 @@ def classify(addr, name, adv):
 AD_QUEUE = None  # set in main(); the callback only enqueues
 TP_KEYS = {}     # per-device TempPro company-id key sets
 
+# The raw-HCI TempPro road (2026-12-30, the
+# second freeze): BlueZ's merged manufacturer
+# view cannot rank its accumulated entries by
+# recency - proven by probe: 39 accumulated
+# keys, the dictionary order static, the cabin
+# value pinnable at a peak for hours while the
+# sensor falls through temperatures it has
+# advertised before. A raw HCI socket receives
+# every advertising report unmerged, exactly
+# the phone's view. Addresses in this map are
+# fed by that road (value: last frame epoch);
+# the bleak callback drops its merged adverts
+# for an address the raw road has fed within
+# the last 30 seconds, so the two views never
+# compete for the seat.
+RAW_TP_LIVE = {}
+
 
 def on_advert(device, adv):
     # Keep the scan callback nearly free: enqueue the raw
@@ -276,9 +293,14 @@ def on_advert(device, adv):
     # pinned at the sequence's first value (17.4 C) for
     # an hour while light one-off scans heard the whole
     # rotating sequence.
+    addr_up = device.address.upper()
+    if time.time() - RAW_TP_LIVE.get(addr_up, 0) < 30:
+        # The raw road owns this family's seat;
+        # the merged view must not compete.
+        return
     if AD_QUEUE is not None:
         AD_QUEUE.append((
-            device.address.upper(),
+            addr_up,
             adv.local_name or device.name or "",
             dict(adv.manufacturer_data or {}),
             list(adv.service_uuids or []),
@@ -294,6 +316,49 @@ class _Adv:
         self.service_uuids = uuids
         self.local_name = name
         self.rssi = rssi
+
+
+def _seat_tp(ent, addr, kind, p, cid):
+    """Seat one decoded TempPro payload as the
+    device's current reading, under the safety
+    batch's bounds. Shared by the merged-view
+    path and the raw-HCI path."""
+    tc = (p[1] | (p[2] << 8)) / 10.0
+    hum = p[3]
+    if tc < -40.0 or tc > 85.0 or hum > 100:
+        # Bounds (safety batch 2026-12-30): keep
+        # the last good current; record the
+        # rejection with its raw bytes.
+        rej = {
+            "temp_c_raw": round(tc, 1),
+            "humidity": hum,
+            "payload_hex": p.hex(),
+        }
+        if ent.get("tp_reject") != rej:
+            ent["tp_reject"] = rej
+            log_event({
+                "event": "decode_rejected",
+                "address": addr, "kind": kind,
+                **rej,
+                "zero_watch": (
+                    addr == OUTDOOR_ADDR),
+            })
+        return
+    ent.pop("tp_reject", None)
+    ent["tp_current"] = {
+        "temp_c": round(tc, 1),
+        "temp_f": round(
+            tc * 9.0 / 5.0 + 32.0, 1),
+        "humidity": hum,
+        "tail_hex": p[4:7].hex(),
+    }
+    # The forward row's mfr map, in the phone's
+    # posted shape: ONLY the entry decoded as
+    # current (the merged BlueZ dict carries
+    # every temperature ever seen; forwarding it
+    # whole would hand the collector the freeze
+    # this decode exists to escape).
+    ent["tp_mfr"] = {str(cid): p[2:].hex()}
 
 
 def process_advert(addr, name, mfr, uuids, rssi):
@@ -351,11 +416,22 @@ def process_advert(addr, name, mfr, uuids, rssi):
         # and a naive first-entry decode pins forever
         # at the oldest (the Pi sat at 17.4 C for an
         # hour while the sensor stood at 18.4). The
-        # current reading is the entry whose company
-        # id is NEW since the previous advertisement;
-        # track the key set per device and decode that
-        # entry. (The phone reads raw single frames
-        # and never sees the merge.)
+        # first fix (decode the entry whose key is NEW
+        # since the previous advertisement) cured the
+        # climb and failed the fall, the same evening:
+        # descending through temperatures advertised
+        # on the way up, no key is ever new again, and
+        # the value pinned at the peak (76.8 F) while
+        # the cabin fell to the band floor and the
+        # master, reading a fresh-aged lie, held the
+        # heater off. A probe that evening proved the
+        # merged dictionary carries no recency signal
+        # at all (39 keys, static order). The durable
+        # road is the raw HCI socket below: every
+        # advertising report, unmerged - the phone's
+        # view. The key-set path remains only as the
+        # degraded fallback for when the raw socket
+        # cannot open.
         mfr = mfr or {}
         c2 = {}
         for cid, val in mfr.items():
@@ -367,56 +443,26 @@ def process_advert(addr, name, mfr, uuids, rssi):
             # set inside it crashed write_inventory's
             # json.dump (not serializable) and looped
             # the service 25 times on 2026-12-30.
-            last_keys = TP_KEYS.get(addr) or set()
-            new_keys = [k for k in c2 if k not in last_keys]
-            if new_keys:
-                p = c2[new_keys[-1]]
-                tc = (p[1] | (p[2] << 8)) / 10.0
-                hum = p[3]
-                if tc < -40.0 or tc > 85.0 or hum > 100:
-                    # Bounds (safety batch 2026-12-30):
-                    # keep the last good current; record
-                    # the rejection with its raw bytes.
-                    rej = {
-                        "temp_c_raw": round(tc, 1),
-                        "humidity": hum,
-                        "payload_hex": p.hex(),
-                    }
-                    if ent.get("tp_reject") != rej:
-                        ent["tp_reject"] = rej
-                        log_event({
-                            "event": "decode_rejected",
-                            "address": addr, "kind": kind,
-                            **rej,
-                            "zero_watch": (
-                                addr == OUTDOOR_ADDR),
-                        })
-                else:
-                    ent.pop("tp_reject", None)
-                    ent["tp_current"] = {
-                        "temp_c": round(tc, 1),
-                        "temp_f": round(
-                            tc * 9.0 / 5.0 + 32.0, 1),
-                        "humidity": hum,
-                        "tail_hex": p[4:7].hex(),
-                    }
-                    # The forward row's mfr map, in
-                    # the phone's posted shape: ONLY
-                    # the entry decoded as current
-                    # (the merged BlueZ dict carries
-                    # every temperature ever seen;
-                    # forwarding it whole would hand
-                    # the collector the freeze this
-                    # decode exists to escape).
-                    ent["tp_mfr"] = {
-                        str(new_keys[-1]): p[2:].hex(),
-                    }
-            TP_KEYS[addr] = set(c2.keys())
+            if "raw-hci" in (uuids or []):
+                # A single unmerged frame from the
+                # raw road: it IS the current
+                # reading, no key archaeology.
+                cid0, p0 = next(iter(c2.items()))
+                _seat_tp(ent, addr, kind, p0, cid0)
+            else:
+                last_keys = TP_KEYS.get(addr) or set()
+                new_keys = [k for k in c2
+                            if k not in last_keys]
+                if new_keys:
+                    _seat_tp(ent, addr, kind,
+                             c2[new_keys[-1]],
+                             new_keys[-1])
+                TP_KEYS[addr] = set(c2.keys())
             decoded = ent.get("tp_current") or decoded
             # Zero-crossing watch (safety batch): flag
             # outdoor readings near/below freezing so the
             # negative encoding can be pinned from them.
-            if (addr == "00:00:00:00:00:31" and decoded
+            if (addr == OUTDOOR_ADDR and decoded
                     and decoded.get("temp_c") is not None
                     and decoded["temp_c"] <= 2.0):
                 ent["zero_watch"] = True
@@ -651,11 +697,97 @@ async def drain_queue():
         await asyncio.sleep(0.1)
 
 
+def _hci_temppro_thread():
+    """Raw HCI advertising reports for the TempPro
+    family. Opens an HCI socket on the house
+    adapter and reads LE Advertising Report events
+    directly - bluetoothd owns the scan; this
+    socket only listens, the btmon road. Each
+    report for a known TempPro address is enqueued
+    as a single-entry manufacturer dict marked
+    'raw-hci', indistinguishable downstream from
+    the phone's raw frames. Any failure leaves the
+    bleak merged path in place (degraded, and the
+    failure is logged, never silent)."""
+    import socket
+    import struct
+    import threading  # noqa: F401  (thread started by caller)
+    tp_addrs = {a for a, (k, _l) in KNOWN.items()
+                if k == "temppro"}
+    try:
+        s = socket.socket(socket.AF_BLUETOOTH,
+                          socket.SOCK_RAW, 1)
+        # hci_filter: event packets only, LE Meta
+        # event (0x3E) unmasked.
+        flt = struct.pack(
+            "<LLLHxx", 1 << 4, 0, 1 << (0x3E - 32), 0)
+        s.setsockopt(socket.SOL_HCI, 2, flt)
+        try:
+            s.bind((0,))
+        except Exception:
+            s.bind(0)
+    except Exception as e:
+        log_event({"event": "hci_raw_unavailable",
+                   "error": str(e)[:120]})
+        return
+    log_event({"event": "hci_raw_started",
+               "addrs": sorted(tp_addrs)})
+    while True:
+        try:
+            pkt = s.recv(4096)
+        except Exception as e:
+            log_event({"event": "hci_raw_error",
+                       "error": str(e)[:120]})
+            return
+        if len(pkt) < 4 or pkt[0] != 0x04 \
+                or pkt[1] != 0x3E or pkt[3] != 0x02:
+            continue
+        body = pkt[3:3 + pkt[2]]
+        n = body[1]
+        off = 2
+        for _ in range(n):
+            if off + 9 > len(body):
+                break
+            dlen = body[off + 8]
+            data = body[off + 9:off + 9 + dlen]
+            tail = off + 9 + dlen
+            rssi = body[tail] - 256 if tail < len(body) \
+                and body[tail] > 127 else \
+                (body[tail] if tail < len(body) else 0)
+            addr = ":".join(
+                "%02X" % b
+                for b in reversed(body[off + 2:off + 8]))
+            off = tail + 1
+            if addr not in tp_addrs:
+                continue
+            i = 0
+            while i + 1 < len(data):
+                ln = data[i]
+                if ln == 0 or i + 1 + ln > len(data):
+                    break
+                if data[i + 1] == 0xFF and ln >= 3:
+                    val = data[i + 2:i + 1 + ln]
+                    cid = val[0] | (val[1] << 8)
+                    payload = bytes(val)
+                    if payload and payload[0] == 0xC2 \
+                            and len(payload) >= 7:
+                        RAW_TP_LIVE[addr] = time.time()
+                        if AD_QUEUE is not None:
+                            AD_QUEUE.append((
+                                addr, "",
+                                {cid: payload[2:]},
+                                ["raw-hci"], rssi))
+                i += 1 + ln
+
+
 async def main():
     import os
     global AD_QUEUE
     import collections
     AD_QUEUE = collections.deque(maxlen=5000)
+    import threading
+    threading.Thread(target=_hci_temppro_thread,
+                     daemon=True).start()
     os.makedirs(STATE_DIR, exist_ok=True)
     radio_care()
     asyncio.ensure_future(drain_queue())
