@@ -226,6 +226,7 @@ def decode_victron(addr, mfr):
     out["volts"] = round(volts, 2)
     if aux_mode == 2:
         temp_c = u16(6) / 100.0 - 273.15
+        out["temp_c"] = round(temp_c, 2)
         out["temp_f"] = round(temp_c * 9.0 / 5.0 + 32.0, 1)
         out["decode"] = "ok"
     else:
@@ -412,6 +413,9 @@ def process_advert(addr, name, mfr, uuids, rssi):
         if ent.get("zero_watch"):
             row["zero_watch"] = True
         log_event(row)
+        fwd = build_forward_row(ent)
+        if fwd is not None:
+            _forward_pending.append(fwd)
         ent["last_log"] = now
 
 
@@ -427,6 +431,121 @@ def write_inventory():
         json.dump(snap, f, indent=1, default=str)
     import os
     os.replace(tmp, f"{STATE_DIR}/inventory.json")
+
+
+# ---------- forwarding (the third collector) ----------
+# Chad's principle (2026-12-30): the master device
+# forwards its information; every device uploads to
+# the server and all of it compiles into one
+# timeline. Each decoded-change event (the same
+# trigger that writes the sightings log's reading
+# rows, heartbeat included) also queues a forward
+# row in the phone's posted shapes with src "pi";
+# a loop posts the queued rows to the same upload
+# road the brain's rows travel every 20 seconds.
+# IT owns the merge (2026-12-30): timestamp dedupe
+# with the phone winning inside a 50-second window,
+# pi rows filling where the phone is silent. Row
+# timestamps are the readings' own local stamps.
+# Battery rows carry the bank temperature under
+# bank_temp_f beside the phone shape's tc field
+# (the 2026-12-26 convention: the Victron temp is
+# the bank's own, never the display temperature).
+# Forwarding never touches the radio path, and a
+# failed post keeps the batch for the next cycle
+# (capped).
+
+FORWARD_URL = piconfig.upload_url(
+    "https://example.com/upload")
+FORWARD_TOKEN_PATH = piconfig.token_path(
+    "/etc/homestead-pi/upload-token.txt")
+HOME_ADDR = dict(_ADDR_PAIRS)["00:00:00:00:00:20"]
+SECOND_ADDR = dict(_ADDR_PAIRS)["00:00:00:00:00:21"]
+HEATER_ADDR = dict(_ADDR_PAIRS)["00:00:00:00:00:10"]
+_forward_pending = []
+
+
+def build_forward_row(ent):
+    dec = ent.get("decoded")
+    if not dec:
+        return None
+    seen = ent.get("last_seen_epoch") or 0
+    if not seen:
+        return None
+    ts = datetime.fromtimestamp(seen).astimezone().isoformat(
+        timespec="seconds")
+    t_ms = int(seen * 1000)
+    addr = ent.get("address")
+    kind = ent.get("kind")
+    if kind == "victron" and dec.get("volts") is not None:
+        if addr == HOME_ADDR:
+            row = {"ts": ts, "v": dec["volts"], "src": "pi"}
+            if dec.get("temp_c") is not None:
+                row["tc"] = dec["temp_c"]
+            if dec.get("temp_f") is not None:
+                row["bank_temp_f"] = dec["temp_f"]
+            return row
+        if addr == SECOND_ADDR:
+            row = {"ts": ts, "mac": addr,
+                   "volts": dec["volts"], "src": "pi"}
+            if dec.get("temp_c") is not None:
+                row["temp_c"] = dec["temp_c"]
+            return row
+        return None
+    if kind == "temppro" and dec.get("temp_f") is not None:
+        return {
+            "kind": "temppro", "t": t_ms, "ts": ts,
+            "mac": addr, "name": ent.get("name"),
+            "rssi": ent.get("rssi_last"), "src": "pi",
+            "decoded": {
+                "temp_c": dec.get("temp_c"),
+                "temp_f": dec.get("temp_f"),
+                "humidity": dec.get("humidity"),
+                "tail": dec.get("tail_hex"),
+                "t": t_ms,
+            },
+        }
+    if kind == "heater":
+        return {
+            "kind": "heater", "t": t_ms, "ts": ts,
+            "mac": addr,
+            "name": dec.get("name") or "the heater",
+            "rssi": ent.get("rssi_last"), "src": "pi",
+        }
+    return None
+
+
+def post_forward(rows):
+    import urllib.request
+    with open(FORWARD_TOKEN_PATH) as f:
+        token = f.read().strip()
+    body = json.dumps(rows).encode()
+    req = urllib.request.Request(
+        FORWARD_URL, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("X-Upload-Token", token)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.status == 200
+
+
+async def forward_loop():
+    while True:
+        await asyncio.sleep(20)
+        if not _forward_pending:
+            continue
+        rows = list(_forward_pending)
+        try:
+            ok = await asyncio.to_thread(post_forward, rows)
+        except Exception as e:
+            print(f"forward failed ({e}); batch kept",
+                  flush=True)
+            continue
+        if ok:
+            del _forward_pending[:len(rows)]
+            log_event({"event": "forwarded",
+                       "rows": len(rows)})
+        if len(_forward_pending) > 480:
+            del _forward_pending[:-480]
 
 
 def radio_care():
@@ -468,6 +587,7 @@ async def main():
     os.makedirs(STATE_DIR, exist_ok=True)
     radio_care()
     asyncio.ensure_future(drain_queue())
+    asyncio.ensure_future(forward_loop())
     # Straight to active, exactly the construction the
     # one-off diagnostic scans use: the passive attempt
     # (which always fails on this BlueZ) left a
