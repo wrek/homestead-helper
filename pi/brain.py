@@ -102,6 +102,15 @@ NUDGE_MIN_MS = 300_000
 EXPECT_STALE_MS = 900_000
 ABSENT_MS = 900_000
 BAND_HALF_F = 2.0
+# Chad's ruling (2026-12-30, after the 77-degree
+# overrun): "Cut outright only a few degrees above
+# the band top." Seated at 3.0 F above the band
+# top, named to Chad in the landed report so he
+# can correct the number: at or above band_high +
+# CUT_MARGIN_F a running heater is cut outright;
+# between the band top and the margin the
+# step-down stands.
+CUT_MARGIN_F = 3.0
 DAY_TARGET_DEFAULT = 71.0
 NIGHT_TARGET_DEFAULT = 68.0
 
@@ -639,6 +648,19 @@ def decide(st, pol, hv, truth, lease, now):
         setp = hv["setpoint"]
         if setp is None:
             return ("hold", "none", {})
+        if truth_f >= pol["band_high"] + CUT_MARGIN_F:
+            # The outright cut (Chad's ruling,
+            # 2026-12-30). A power command, not a
+            # level step: the nudge clamp below
+            # does not gate it.
+            st["last_cmd_setpoint"] = 0
+            st["last_cmd_power"] = "off"
+            st["last_cmd_ms"] = now
+            return ("above_band_cut", "power_off",
+                    {"margin_f": CUT_MARGIN_F,
+                     "over_f": round(
+                         truth_f - pol["band_high"],
+                         1)})
         shared_due = (
             not lease
             or not lease.get("last_step_epoch")
