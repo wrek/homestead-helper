@@ -687,7 +687,23 @@ def decide(st, pol, hv, truth, lease, now):
                 floored = True
         target = pol["override"] if pol["override"] is not \
             None else demand
-        clamped = max(1, min(10, target))
+        # Chad's standing law (2026-12-30): "0 IS
+        # ALWAYS an option on the heater." Level 0 -
+        # off - is an available actuation choice in
+        # this composition, never fenced off by the
+        # clamp and never reachable only in
+        # principle: the demand may compose to 0
+        # (a step down from level 1 above the band,
+        # or an override of 0), and 0 actuates as a
+        # power_off through the step path.
+        clamped = max(0, min(10, target))
+        if clamped == 0 and clamped != setp and nudge_due:
+            st["last_nudge_ms"] = now
+            st["last_cmd_setpoint"] = 0
+            st["last_cmd_power"] = "off"
+            st["last_cmd_ms"] = now
+            return ("step_to_off", "power_off",
+                    {"from": setp})
         if clamped != setp and nudge_due:
             st["last_nudge_ms"] = now
             st["last_cmd_setpoint"] = clamped
