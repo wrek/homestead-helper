@@ -289,6 +289,15 @@ def process_advert(addr, name, mfr, uuids, rssi):
         decoded = decode_temppro(adv.manufacturer_data or {})
     elif kind == "victron":
         decoded = decode_victron(addr, adv.manufacturer_data or {})
+        if decoded is not None and \
+                decoded.get("decode") == "ok":
+            # The envelope bytes ride the forward
+            # row as data_hex (the phone's cabin
+            # road carries them the same way; the
+            # collector's cabin decode reads them).
+            env = (adv.manufacturer_data or {}).get(0x02E1)
+            if env:
+                pending_victron_hex[addr] = bytes(env).hex()
     elif kind == "heater":
         decoded = {
             "name": name,
@@ -375,6 +384,17 @@ def process_advert(addr, name, mfr, uuids, rssi):
                             tc * 9.0 / 5.0 + 32.0, 1),
                         "humidity": hum,
                         "tail_hex": p[4:7].hex(),
+                    }
+                    # The forward row's mfr map, in
+                    # the phone's posted shape: ONLY
+                    # the entry decoded as current
+                    # (the merged BlueZ dict carries
+                    # every temperature ever seen;
+                    # forwarding it whole would hand
+                    # the collector the freeze this
+                    # decode exists to escape).
+                    ent["tp_mfr"] = {
+                        str(new_keys[-1]): p[2:].hex(),
                     }
             TP_KEYS[addr] = set(c2.keys())
             decoded = ent.get("tp_current") or decoded
@@ -463,6 +483,7 @@ HOME_ADDR = dict(_ADDR_PAIRS)["00:00:00:00:00:20"]
 SECOND_ADDR = dict(_ADDR_PAIRS)["00:00:00:00:00:21"]
 HEATER_ADDR = dict(_ADDR_PAIRS)["00:00:00:00:00:10"]
 _forward_pending = []
+pending_victron_hex = {}
 
 
 def build_forward_row(ent):
@@ -490,6 +511,9 @@ def build_forward_row(ent):
                    "volts": dec["volts"], "src": "pi"}
             if dec.get("temp_c") is not None:
                 row["temp_c"] = dec["temp_c"]
+            if pending_victron_hex.get(addr):
+                row["data_hex"] = \
+                    pending_victron_hex[addr]
             return row
         return None
     if kind == "temppro" and dec.get("temp_f") is not None:
@@ -497,6 +521,9 @@ def build_forward_row(ent):
             "kind": "temppro", "t": t_ms, "ts": ts,
             "mac": addr, "name": ent.get("name"),
             "rssi": ent.get("rssi_last"), "src": "pi",
+            "raw": "",
+            "mfr": ent.get("tp_mfr") or {},
+            "svc": {}, "uuids": [],
             "decoded": {
                 "temp_c": dec.get("temp_c"),
                 "temp_f": dec.get("temp_f"),
