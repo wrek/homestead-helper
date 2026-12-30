@@ -224,10 +224,25 @@ def decode_victron(addr, mfr):
     volts = (raw_v - 0x10000 if raw_v >= 0x8000 else raw_v) / 100.0
     aux_mode = plain[8] & 0x03
     out["volts"] = round(volts, 2)
+    if not (0.0 <= volts <= 60.0):
+        # A frame whose key-check byte matched by
+        # chance decrypts to garbage with a valid
+        # shape (proven live 2026-12-30 15:22 EST:
+        # -27.5 V / -272.89 C from the alternate
+        # payload family). Plausibility is the gate
+        # the coincidence cannot pass: the values
+        # stay in the record, the decode is marked,
+        # and the caller never seats it over the
+        # last good readout.
+        out["decode"] = "implausible"
+        return out
     if aux_mode == 2:
         temp_c = u16(6) / 100.0 - 273.15
         out["temp_c"] = round(temp_c, 2)
         out["temp_f"] = round(temp_c * 9.0 / 5.0 + 32.0, 1)
+        if not (-40.0 <= temp_c <= 85.0):
+            out["decode"] = "implausible"
+            return out
         out["decode"] = "ok"
     else:
         out["decode"] = f"ok, no temperature (aux mode {aux_mode})"
@@ -422,6 +437,18 @@ def process_advert(addr, name, mfr, uuids, rssi):
         ent["alt_frames"] += 1
         ent["alt_frame_head"] = decoded.get("frame_head")
         decoded = None
+    if decoded is not None and \
+            decoded.get("decode") == "implausible":
+        # Same discipline as other_frame: counted,
+        # never seated over the last good readout,
+        # never forwarded. (The 2026-12-30 15:22
+        # garbage frame carried volts -27.5 into a
+        # forward batch; the collector refused the
+        # whole batch and the kept batch starved
+        # the leg for 25 minutes.)
+        ent["implausible_frames"] = \
+            ent.get("implausible_frames", 0) + 1
+        decoded = None
     changed = decoded is not None and decoded != ent["decoded"]
     if decoded is not None:
         ent["decoded"] = decoded
@@ -564,8 +591,26 @@ async def forward_loop():
         try:
             ok = await asyncio.to_thread(post_forward, rows)
         except Exception as e:
-            print(f"forward failed ({e}); batch kept",
-                  flush=True)
+            if getattr(e, "code", None) == 400 and \
+                    len(rows) > 1:
+                # A 400 is the collector refusing a
+                # row, not a road failure: keeping
+                # the whole batch would starve the
+                # leg on one bad row forever (the
+                # 2026-12-30 stall). Shed the oldest
+                # half - the shed readings stay in
+                # the sightings log - and let the
+                # newer half retry on the next pass.
+                shed = len(rows) // 2
+                del _forward_pending[:shed]
+                log_event({"event": "forward_shed",
+                           "rows": shed,
+                           "reason": "http_400"})
+                print(f"forward refused (400); shed "
+                      f"{shed} oldest rows", flush=True)
+            else:
+                print(f"forward failed ({e}); batch kept",
+                      flush=True)
             continue
         if ok:
             del _forward_pending[:len(rows)]
