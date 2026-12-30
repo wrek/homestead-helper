@@ -123,6 +123,21 @@ CUT_MARGIN_F = 3.0
 # start at 5; otherwise the standing start
 # level. The thresholds are named in the landed
 # report for Chad to correct.
+# Chad's tight-hold ruling (2026-12-30): "never
+# let it get near the bands try to keep a
+# single temp." The seated target is the
+# temperature to HOLD; the band edges are hard
+# limits, not the operating range. Correction
+# begins on a small deviation from target -
+# seated here at 1.0 F either side, named in
+# the landed report for Chad to correct: below
+# target - 1 the demand steps up, above
+# target + 1 it steps down, and a stopped
+# heater lights at target - 1 rather than
+# waiting for the floor. The band keeps its
+# remaining jobs: the outright cut above it
+# and the start law's floor references.
+HOLD_DEADBAND_F = 1.0
 CATCHUP_HIGH_DEFICIT_F = 4.0
 CATCHUP_MID_DEFICIT_F = 2.0
 CATCHUP_EC_MINUTES = 15
@@ -704,14 +719,15 @@ def decide(st, pol, hv, truth, lease, now):
         )
         nudge_due = now - st.get("last_nudge_ms", 0) \
             >= NUDGE_MIN_MS and shared_due
-        if truth_f < pol["band_low"]:
+        if truth_f < pol["target"] - HOLD_DEADBAND_F:
             demand = setp + 1
-        elif truth_f > pol["band_high"]:
+        elif truth_f > pol["target"] + HOLD_DEADBAND_F:
             demand = setp - 1
         else:
             demand = setp
         floored = False
         if pol["override"] is None and st.get("ff_active") \
+                and truth_f < pol["target"] \
                 and truth_f <= pol["band_high"] \
                 - FF_GATE_MARGIN_F:
             eff = st.get("ff_effective_floor", 0)
@@ -758,7 +774,8 @@ def decide(st, pol, hv, truth, lease, now):
             ec = early_catch_minutes(st, truth_f,
                                      pol["band_low"])
         want_heat = truth_f <= pol["band_low"] or \
-            pol["override"] is not None or ec is not None
+            truth_f <= pol["target"] - HOLD_DEADBAND_F \
+            or pol["override"] is not None or ec is not None
         if not want_heat:
             st["start_attempts"] = 0
             return ("off_no_need", "none", {})
