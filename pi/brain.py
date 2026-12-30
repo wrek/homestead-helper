@@ -491,6 +491,67 @@ def post_master_row(claim, witness, present, now,
         return False
 
 
+def post_heater_state(after, now):
+    """The actor reports its own act (2026-12-30):
+    after a confirmed actuation, post the heater's
+    after-state as a heater-state row, so the shared
+    record carries the new state on the master's own
+    post instead of the next third-party poll - the
+    lag Chad's 17:28 screenshot caught (the app read
+    OFF four minutes after a confirmed start).
+    Ingest confirmed by IT from the collector's code
+    the same evening: kind "heater-state" on the
+    upload endpoint, a fixed field set, append-only,
+    readers take the newest row by ts."""
+    try:
+        if not after:
+            return False
+        if after.get("off"):
+            state = "off, inactive"
+        elif after.get("turning_off"):
+            state = "turning off, fan/blowing"
+        elif after.get("running"):
+            state = "%s, running" % after.get("state")
+        elif after.get("error"):
+            state = "error, %s" % (
+                after.get("fault") or "E??")
+        else:
+            state = after.get("label") or ""
+        cabin_f = after.get("cabin_f")
+        raw_ass = after.get("auto_start_stop")
+        row = {
+            "kind": "heater-state",
+            "ts": datetime.fromtimestamp(
+                now / 1000.0, TZ).strftime(
+                "%Y-%m-%dT%H:%M:%S"),
+            "state": state,
+            "mode": after.get("mode_name") or "",
+            "setpoint": after.get("setpoint"),
+            "supply_v": after.get("supply_v"),
+            "case_temp_f": after.get("case_f"),
+            "cabin_temp_f": cabin_f,
+            "temp_f": cabin_f,
+            "temp_c": (round((cabin_f - 32.0) * 5.0 / 9.0, 1)
+                       if cabin_f is not None else 0),
+            "unit": "F",
+            "auto_start_stop": (
+                "disabled" if raw_ass == 2
+                else str(raw_ass)),
+            "src": "pi-brain",
+        }
+        with open(TOKEN_PATH) as f:
+            token = f.read().strip()
+        body = json.dumps([row]).encode()
+        req = urllib.request.Request(
+            UPLOAD_URL, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("X-Upload-Token", token)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def presence_home():
     try:
         subprocess.run(
@@ -1324,6 +1385,13 @@ def cycle(st):
                      "action": action, "level": lvl,
                      "confirmed": res.get("confirmed"),
                      "sent": res.get("sent")})
+            if res.get("after"):
+                hs_ok = post_heater_state(
+                    res["after"], now)
+                log_row({"event": "heater_state_posted",
+                         "ok": hs_ok,
+                         "state": (res["after"] or {}).get(
+                             "label")})
     if claim is not None:
         ok = post_master_row(
             claim, witness, present, now,
