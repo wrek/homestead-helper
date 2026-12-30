@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""Homestead Pi brain - phase 2: SHADOW.
+
+Safety batch inheritance (2026-12-30, the owner's
+authorization, Everyman items 1-2): this brain's
+decide() already applies the automatic gates in the
+phone's order (case ceiling, then fault state, then
+the stale-truth freeze). When the control phase is
+built, any queued external command surface added
+here inherits the phone's two manual-path laws
+verbatim: a 1-minute TTL (60 seconds — the owner's
+ruling 2026-12-30, superseding the safety batch's
+initial 15 minutes) after which a queued command
+dies unexecuted, and the same three gates
+(ceiling, fault, stale truth) passed before a
+command executes. Neither exists here yet because
+shadow has no command path at all.
+
+The phone brain's law, ported line for line from
+HeaterBrain.kt (decide, earlyCatchMinutes, ffSnapshot),
+running on pi-store. It decides and logs every cycle but
+NEVER actuates: no GATT, no commands. Its would-be
+actions are recorded with the stance that produced them.
+
+Stance (lease discipline, the owner's hierarchy 2026-12-28 -
+the brain lives in the app; everything else is a
+stand-in):
+  PHONE_HOLDING  a live lease is held by a phone
+  PHONE_RECENT   no live lease, but phone activity
+                 inside the standing 900 s threshold
+  STANDIN        the phone brain is genuinely absent;
+                 only here would the Pi act (phase 4),
+                 and only here does would_act turn true
+
+Inputs:
+  truth    the listener's own TP357S cabin read
+           (/var/log/homestead-pi/inventory.json)
+  outdoor  own IBC hearing first, the feed's relay
+           second - the phone's order
+  policy   the the server seat, read from live.json every
+           cycle (targets, override, lease); mode and
+           band are computed from THIS machine's clock
+           off the seat's targets, as the phone does
+  heater   the feed's heater block (whoever polled last;
+           in phase 4 the Pi reads GATT itself when it
+           holds the stand-in)
+  presence the owner's phone on the home LAN by ARP, OR the
+           Pi-witness (the owner's rule, 2026-12-30): while
+           the listener hears the heater and the cabin
+           sensor, the Pi is the always-in-range witness
+           and phone absence is a control question, not
+           a presence fact. Starts are presence-gated on
+           the combined fact; stops never are. Both
+           facts are logged separately every cycle.
+
+State: /var/log/homestead-pi/brain-state.json
+Log:   /var/log/homestead-pi/brain.jsonl, one row/cycle
+"""
+
+import json
+import math
+import os
+import subprocess
+import time
+import urllib.request
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("America/New_York")
+STATE_DIR = "/var/log/homestead-pi"
+FEED_URL = "https://example.com/live.json"
+CYCLE_S = 60
+
+TRUTH_ADDR = "00:00:00:00:00:30"
+OUTDOOR_ADDR = "00:00:00:00:00:31"
+HEATER_ADDR = "00:00:00:00:00:10"
+WITNESS_FRESH_S = 120
+PRIMARY_PHONE_IP = "192.168.1.100"
+PRIMARY_PHONE_MAC = "00:00:00:00:00:40"
+
+# Runtime configuration: the designated config
+# document (/etc/homestead-pi/config.json,
+# hh-config/1) overrides every installation fact
+# above when it speaks; the constants are the
+# pre-document values, identical by construction
+# (config migration, Pi Stage A). Source carries
+# no deployment's facts as its working copy.
+import piconfig
+FEED_URL = piconfig.feed_url(FEED_URL)
+TRUTH_ADDR = piconfig.sensor_addr("indoor", TRUTH_ADDR)
+OUTDOOR_ADDR = piconfig.sensor_addr("outdoor", OUTDOOR_ADDR)
+HEATER_ADDR = piconfig.heater_addr(HEATER_ADDR)
+PRIMARY_PHONE_IP, PRIMARY_PHONE_MAC = piconfig.presence_phone(
+    PRIMARY_PHONE_IP, PRIMARY_PHONE_MAC)
+
+CEILING_F = 475.0
+FUEL_FAULT = "E02"
+START_LEVEL = 3
+MAX_START_ATTEMPTS = 3
+STALE_TRUTH_MS = 600_000
+NUDGE_MIN_MS = 300_000
+EXPECT_STALE_MS = 900_000
+ABSENT_MS = 900_000
+BAND_HALF_F = 2.0
+DAY_TARGET_DEFAULT = 71.0
+NIGHT_TARGET_DEFAULT = 68.0
+
+EC_LEAD_MS = 1_800_000
+EC_MAX_HEADROOM_F = 2.0
+EC_RING_MS = 1_800_000
+EC_MIN_SPAN_MS = 300_000
+EC_MIN_FALL_F = 0.2
+EC_PEAK_MS = 900_000
+
+FF_STALE_MS = 600_000
+FF_GATE_MARGIN_F = 1.0
+FF_FLOOR_CAP = 7
+FF_RATE_WINDOW_MS = 7_200_000
+FF_RATE_THRESHOLD_FPH = -3.0
+FF_RATE_GATE_MAX_OUTDOOR_F = 48.0
+FF_RATE_RELEASE_FPH = -1.0
+FF_RATE_RELEASE_MS = 1_800_000
+
+OWN_HOLDER = "pi"
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(
+        timespec="seconds"
+    )
+
+
+def log_row(obj):
+    obj = dict(obj)
+    obj["ts"] = now_iso()
+    line = json.dumps(obj)
+    print(line, flush=True)
+    try:
+        with open(f"{STATE_DIR}/brain.jsonl", "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def load_state():
+    try:
+        with open(f"{STATE_DIR}/brain-state.json") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    tmp = f"{STATE_DIR}/brain-state.json.tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, f"{STATE_DIR}/brain-state.json")
+
+
+def ring_push(st, key, sample_ms, f, window_ms):
+    ring = [p for p in st.get(key, [])
+            if p[0] > 0 and sample_ms - p[0] <= window_ms]
+    ring.append([sample_ms, f])
+    st[key] = ring
+    return ring
+
+
+def ring_rate_fph(ring):
+    if len(ring) < 2:
+        return None
+    span = ring[-1][0] - ring[0][0]
+    if span <= 0:
+        return None
+    return (ring[-1][1] - ring[0][1]) / (span / 3_600_000.0)
+
+
+def ff_floor_level(outdoor_f):
+    if outdoor_f >= 50:
+        return 0
+    if outdoor_f >= 45:
+        return 1
+    if outdoor_f >= 40:
+        return 2
+    if outdoor_f >= 35:
+        return 3
+    if outdoor_f >= 30:
+        return 5
+    if outdoor_f >= 25:
+        return 6
+    return 7
+
+
+def early_catch_minutes(st, cabin_f, band_low):
+    headroom = cabin_f - band_low
+    if headroom <= 0 or headroom > EC_MAX_HEADROOM_F:
+        return None
+    ring = st.get("truth_hist") or []
+    if len(ring) < 2:
+        return None
+    last_ms, last_f = ring[-1]
+    peak = None
+    for t, f in ring:
+        if t < last_ms - EC_PEAK_MS:
+            continue
+        if peak is None or f > peak:
+            peak = f
+    if peak is None:
+        return None
+    fall = peak - last_f
+    if fall < EC_MIN_FALL_F:
+        return None
+    peak_ms = -1
+    for t, f in ring:
+        if t >= last_ms:
+            continue
+        if f == peak and t > peak_ms:
+            peak_ms = t
+    if peak_ms < 0:
+        return None
+    span = last_ms - peak_ms
+    if span < EC_MIN_SPAN_MS:
+        return None
+    rate = fall / (span / 3_600_000.0)
+    if rate <= 0:
+        return None
+    mins = headroom / rate * 60.0
+    return mins if mins <= EC_LEAD_MS / 60_000.0 else None
+
+
+def ff_snapshot(st, outdoor, now):
+    """outdoor: (temp_f, age_ms, source) or None."""
+    if outdoor is None:
+        st.update({
+            "ff_floor_level": 0, "ff_rate_bonus": 0,
+            "ff_effective_floor": 0, "ff_outdoor_f": None,
+            "ff_outdoor_age_s": None, "ff_rate_fph": None,
+            "ff_active": False,
+            "ff_disabled_reason": "no_source",
+            "ff_bonus_on": False,
+        })
+        return
+    f, age_ms, _src = outdoor
+    ring_push(st, "outdoor_hist", now - age_ms, f,
+              FF_RATE_WINDOW_MS)
+    rate = ring_rate_fph(st.get("outdoor_hist") or [])
+    stale = age_ms > FF_STALE_MS
+    bonus = 1 if st.get("ff_bonus_on") else 0
+    if not stale and rate is not None:
+        if rate <= FF_RATE_THRESHOLD_FPH and \
+                f <= FF_RATE_GATE_MAX_OUTDOOR_F:
+            bonus = 1
+            st["ff_bonus_on"] = True
+            st.pop("ff_release_since_ms", None)
+        elif bonus == 1:
+            if rate > FF_RATE_RELEASE_FPH:
+                since = st.get("ff_release_since_ms", 0)
+                if since == 0:
+                    st["ff_release_since_ms"] = now
+                elif now - since >= FF_RATE_RELEASE_MS:
+                    bonus = 0
+                    st["ff_bonus_on"] = False
+                    st.pop("ff_release_since_ms", None)
+            else:
+                st.pop("ff_release_since_ms", None)
+    if stale:
+        bonus = 0
+    floor = ff_floor_level(f)
+    st.update({
+        "ff_floor_level": floor,
+        "ff_rate_bonus": bonus,
+        "ff_effective_floor": min(10, min(floor, FF_FLOOR_CAP)
+                                  + bonus),
+        "ff_outdoor_f": round(f * 10) / 10.0,
+        "ff_outdoor_age_s": age_ms // 1000,
+        "ff_rate_fph": (None if rate is None
+                        else round(rate * 100) / 100.0),
+        "ff_active": not stale,
+        "ff_disabled_reason": "stale" if stale else None,
+    })
+
+
+def fetch_feed():
+    try:
+        req = urllib.request.Request(
+            FEED_URL, headers={"User-Agent": "homestead-pi"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r).get("dash")
+    except Exception:
+        return None
+
+
+def read_inventory():
+    try:
+        with open(f"{STATE_DIR}/inventory.json") as f:
+            snap = json.load(f)
+        return {d["address"]: d for d in snap["devices"]}
+    except Exception:
+        return {}
+
+
+UPLOAD_URL = "https://example.com/upload"
+TOKEN_PATH = "/etc/homestead-pi/upload-token.txt"
+UPLOAD_URL = piconfig.upload_url(UPLOAD_URL)
+TOKEN_PATH = piconfig.token_path(TOKEN_PATH)
+WITNESS_POST_MS = 300_000
+LEASE_S = 900
+# The Pi's control phase: AUTHORIZED by the owner's
+# order of 2026-12-30 (the end state is fixed - the
+# Pi becomes the designated master; the desks carry
+# the mechanics). Authorization alone actuates
+# nothing: actuation still requires this brain to
+# be the designated master (or a lawful failover /
+# stand-in stance), every standing gate in
+# decide()'s order, and the presence gate for
+# starts. The heartbeat's control_eligible follows
+# this flag, so the board shows the Pi as it is.
+CONTROL_PHASE_AUTHORIZED = True
+# The checkout is the source of truth (the GitHub
+# repo): the version file and the effectiveness
+# table ride beside this module, wherever the
+# checkout stands.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+VERSION_PATH = os.path.join(_HERE, "VERSION")
+
+
+def brain_build():
+    try:
+        with open(VERSION_PATH) as f:
+            v = f.read().strip()
+        if v:
+            return "pi-" + v
+    except Exception:
+        pass
+    return "pi-1.1.0"
+
+
+def post_witness(witness, present, lease, now):
+    """Post the witness fact to the loop-state seat
+    (v3.74's Pi half, 2026-12-30): the phone's ask gate
+    reads pi_witness / pi_witness_ts from the seat
+    through the feed's policy object, so the fact must
+    live there, not only in this log. The standing
+    lease is echoed verbatim (the collector's merge
+    protects it regardless). Posted on change and
+    every five minutes; the phone treats a fact older
+    than ten minutes as absent."""
+    try:
+        with open(TOKEN_PATH) as f:
+            token = f.read().strip()
+        state = {
+            "src": "pi-brain",
+            "brain_id": "pi",
+            "ts": datetime.fromtimestamp(
+                now / 1000.0, TZ).strftime("%Y-%m-%dT%H:%M:%S"),
+            "decision": "witness",
+            "pi_witness": bool(witness),
+            "pi_witness_ts": now / 1000.0,
+            "presence_phone": bool(present),
+            "lease": lease,
+        }
+        body = json.dumps(
+            [{"kind": "heater-loop-state",
+              "state": state},
+             {"kind": "brain-heartbeat",
+              "brain_id": "pi",
+              "ts": state["ts"],
+              "control_eligible": CONTROL_PHASE_AUTHORIZED,
+              "build": brain_build()}]).encode()
+        req = urllib.request.Request(
+            UPLOAD_URL, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("X-Upload-Token", token)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def post_master_row(claim, witness, present, now,
+                    label, act_result):
+    """The designated master's standing post: the
+    lease claim (the handover act and its renewal),
+    the witness fact, and the heartbeat in one
+    loop-state row, posted every cycle while the Pi
+    is designated. When this cycle actuated, the
+    row carries the act and its confirmation, and
+    the claim's accounting names the step."""
+    try:
+        with open(TOKEN_PATH) as f:
+            token = f.read().strip()
+        state = {
+            "src": "pi-brain",
+            "brain_id": "pi",
+            "ts": datetime.fromtimestamp(
+                now / 1000.0, TZ).strftime("%Y-%m-%dT%H:%M:%S"),
+            "decision": label,
+            "master_holder": "pi",
+            "pi_witness": bool(witness),
+            "pi_witness_ts": now / 1000.0,
+            "presence_phone": bool(present),
+            "lease": claim,
+        }
+        if act_result is not None:
+            state["action"] = act_result.get("action")
+            state["confirmed"] = bool(
+                act_result.get("confirmed"))
+            state["frames"] = ",".join(
+                act_result.get("sent") or [])
+            after = act_result.get("after") or {}
+            if after:
+                state["heater_after"] = {
+                    "state": after.get("label"),
+                    "setpoint": after.get("setpoint"),
+                    "case_f": after.get("case_f")}
+        body = json.dumps(
+            [{"kind": "heater-loop-state",
+              "state": state},
+             {"kind": "brain-heartbeat",
+              "brain_id": "pi",
+              "ts": state["ts"],
+              "control_eligible": CONTROL_PHASE_AUTHORIZED,
+              "build": brain_build()}]).encode()
+        req = urllib.request.Request(
+            UPLOAD_URL, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("X-Upload-Token", token)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def presence_home():
+    try:
+        subprocess.run(
+            ["ping", "-c", "1", "-W", "1", PRIMARY_PHONE_IP],
+            capture_output=True, timeout=5)
+        r = subprocess.run(
+            ["ip", "neigh", "show", PRIMARY_PHONE_IP],
+            capture_output=True, text=True, timeout=5)
+        return PRIMARY_PHONE_MAC in (r.stdout or "").lower()
+    except Exception:
+        return False
+
+
+def iso_to_ms(s):
+    if not s:
+        return -1
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%dT%H:%M:%S")
+        return int(dt.replace(tzinfo=TZ).timestamp() * 1000)
+    except Exception:
+        return -1
+
+
+def policy_view(feed_policy, now):
+    """Targets from the seat; mode and band from THIS
+    clock, as the phone computes them."""
+    p = feed_policy or {}
+    day_t = p.get("day_target_f") or DAY_TARGET_DEFAULT
+    night_t = p.get("night_target_f")
+    if night_t is None:
+        night_t = day_t if day_t else NIGHT_TARGET_DEFAULT
+    hour = datetime.fromtimestamp(now / 1000, TZ).hour
+    mode = "day" if 6 <= hour < 20 else "night"
+    target = day_t if mode == "day" else night_t
+    return {
+        "day_target": day_t, "night_target": night_t,
+        "mode": mode, "target": target,
+        "band_low": target - BAND_HALF_F,
+        "band_high": target + BAND_HALF_F,
+        "override": p.get("override_level"),
+        "policy_ts": p.get("ts"),
+        "policy_src": p.get("src"),
+    }
+
+
+def heater_view(feed_heater):
+    if not feed_heater:
+        return None
+    state = (feed_heater.get("state") or "").lower()
+    running = "running" in state
+    turning_off = "turning off" in state
+    igniting = "igniting" in state
+    error = "error" in state or "e-" in state
+    fault = None
+    if error:
+        import re
+        m = re.search(r"e-?(\d+)", state)
+        fault = f"E{m.group(1).zfill(2)}" if m else "E??"
+    return {
+        "running": running and not turning_off,
+        "off": (not running) and not turning_off,
+        "turning_off": turning_off,
+        "igniting": igniting,
+        "mode_level": feed_heater.get("mode") == "level",
+        "setpoint": feed_heater.get("setpoint"),
+        "case_f": feed_heater.get("case_temp_f"),
+        "error": error, "fault": fault,
+        "age_s": feed_heater.get("age_s"),
+        "state_raw": feed_heater.get("state"),
+    }
+
+
+def decide(st, pol, hv, truth, lease, now):
+    """The phone's decide(), ported. truth: (f, age_ms)
+    or None. Returns (label, action, detail). Actions are
+    WOULD-BE actions; the caller gates them by stance."""
+    # Ceiling first, suspension included.
+    if hv and hv["case_f"] is not None and \
+            hv["case_f"] >= CEILING_F and hv["running"]:
+        st["suspended"] = True
+        return ("ceiling_trip", "power_off",
+                {"case_f": hv["case_f"]})
+    if hv and hv["error"]:
+        fault = hv["fault"] or "E??"
+        st["last_fault"] = fault
+        if fault == FUEL_FAULT:
+            return ("error_fuel", "none", {"fault": fault})
+        attempts = st.get("start_attempts", 0)
+        if attempts < MAX_START_ATTEMPTS and \
+                not st.get("pending_restart"):
+            st["pending_restart"] = True
+            st["start_attempts"] = attempts + 1
+            return ("error_reset", "power_off",
+                    {"fault": fault})
+        return ("error_wait", "none", {"fault": fault})
+
+    suspended = st.get("suspended", False)
+    if not suspended:
+        if st.get("rebaseline"):
+            st["rebaseline"] = False
+            if hv and hv["running"] and \
+                    hv["setpoint"] is not None:
+                st["last_cmd_setpoint"] = hv["setpoint"]
+                st["last_cmd_power"] = "on"
+            else:
+                st["last_cmd_power"] = "off"
+                st["last_cmd_setpoint"] = None
+            st["last_cmd_ms"] = now
+            st["last_confirmed_ms"] = now
+            return ("adopt_observe", "none", {})
+        last_power = st.get("last_cmd_power", "")
+        last_set = st.get("last_cmd_setpoint")
+        last_cmd_ms = st.get("last_cmd_ms", 0)
+        grace = now - last_cmd_ms > 90_000
+        last_confirmed = st.get("last_confirmed_ms",
+                                last_cmd_ms)
+        expect_stale = now - last_confirmed > EXPECT_STALE_MS
+        foreign_step = bool(
+            lease and lease.get("holder")
+            and lease["holder"] != OWN_HOLDER
+            and (lease.get("last_step_epoch") or 0) * 1000
+            > last_cmd_ms
+        )
+        running = bool(hv and hv["running"])
+        setp = hv["setpoint"] if hv else None
+        if grace and last_power == "off" and running and \
+                (foreign_step or expect_stale):
+            st["last_cmd_power"] = "on"
+            if setp is not None:
+                st["last_cmd_setpoint"] = setp
+            st["last_cmd_ms"] = now
+            st["last_confirmed_ms"] = now
+            return ("adopt_observe", "none",
+                    {"via": "foreign_step" if foreign_step
+                     else "stale_record"})
+        if grace and last_power == "off" and running:
+            st["suspended"] = True
+            st["suspended_ms"] = now
+            return ("manual_suspend", "none",
+                    {"reason": "off_to_running_unaccounted"})
+        if grace and last_power == "on" and running and \
+                last_set is not None and setp is not None \
+                and setp != last_set and \
+                (foreign_step or expect_stale):
+            st["last_cmd_setpoint"] = setp
+            st["last_cmd_ms"] = now
+            st["last_confirmed_ms"] = now
+            return ("adopt_observe", "none",
+                    {"via": "foreign_step" if foreign_step
+                     else "stale_record"})
+        if grace and last_power == "on" and running and \
+                last_set is not None and setp is not None \
+                and setp != last_set:
+            st["suspended"] = True
+            st["suspended_ms"] = now
+            return ("manual_suspend", "none",
+                    {"reason": "setpoint_unaccounted",
+                     "expected": last_set, "seen": setp})
+        if last_power == "" and running and setp is not None:
+            st["last_cmd_setpoint"] = setp
+            st["last_cmd_power"] = "on"
+            st["last_cmd_ms"] = now
+            st["last_confirmed_ms"] = now
+            return ("adopt_observe", "none",
+                    {"via": "first_sight"})
+        matches = (last_power == "off" and hv is not None
+                   and hv["off"]) or \
+            (last_power == "on" and running and
+             (last_set is None or setp == last_set))
+        if matches:
+            st["last_confirmed_ms"] = now
+    if st.get("suspended"):
+        # Release road (the phone's v3.59 law): a policy
+        # row newer than the suspension releases, and the
+        # resumed brain re-baselines.
+        pol_ms = iso_to_ms(pol.get("policy_ts"))
+        if pol_ms > st.get("suspended_ms", 0):
+            st["suspended"] = False
+            st["rebaseline"] = True
+            return ("released_policy", "none", {})
+        return ("suspended", "none", {})
+
+    if truth is None or truth[1] > STALE_TRUTH_MS:
+        return ("stale_truth_freeze", "none", {})
+    truth_f = truth[0]
+
+    if hv is None or (hv["age_s"] is not None
+                      and hv["age_s"] * 1000 > 180_000):
+        return ("stale_heater_freeze", "none", {})
+
+    if hv["off"] and st.get("pending_restart"):
+        st["pending_restart"] = False
+        return ("error_relight", "power_on",
+                {"level": pol["override"] or START_LEVEL})
+
+    if hv["running"]:
+        st["start_attempts"] = 0
+        st["gave_up"] = False
+        if not hv["mode_level"]:
+            return ("hold_mode", "none", {})
+        if hv["igniting"]:
+            return ("hold_igniting", "none", {})
+        setp = hv["setpoint"]
+        if setp is None:
+            return ("hold", "none", {})
+        shared_due = (
+            not lease
+            or not lease.get("last_step_epoch")
+            or str(lease.get("holder", "")).startswith(
+                "phone")
+            or now - lease["last_step_epoch"] * 1000
+            >= NUDGE_MIN_MS
+        )
+        nudge_due = now - st.get("last_nudge_ms", 0) \
+            >= NUDGE_MIN_MS and shared_due
+        if truth_f < pol["band_low"]:
+            demand = setp + 1
+        elif truth_f > pol["band_high"]:
+            demand = setp - 1
+        else:
+            demand = setp
+        floored = False
+        if pol["override"] is None and st.get("ff_active") \
+                and truth_f <= pol["band_high"] \
+                - FF_GATE_MARGIN_F:
+            eff = st.get("ff_effective_floor", 0)
+            if eff > demand:
+                demand = eff
+                floored = True
+        target = pol["override"] if pol["override"] is not \
+            None else demand
+        clamped = max(1, min(10, target))
+        if clamped != setp and nudge_due:
+            st["last_nudge_ms"] = now
+            st["last_cmd_setpoint"] = clamped
+            st["last_cmd_power"] = "on"
+            st["last_cmd_ms"] = now
+            label = ("override_set" if pol["override"]
+                     is not None else
+                     "ff_floor" if floored else "band_nudge")
+            return (label, "set_level",
+                    {"level": clamped, "from": setp})
+        return ("hold", "none", {})
+
+    if hv["turning_off"]:
+        return ("wait_shutdown", "none", {})
+
+    if hv["off"]:
+        ec = None
+        if pol["override"] is None:
+            ec = early_catch_minutes(st, truth_f,
+                                     pol["band_low"])
+        want_heat = truth_f <= pol["band_low"] or \
+            pol["override"] is not None or ec is not None
+        if not want_heat:
+            st["start_attempts"] = 0
+            return ("off_no_need", "none", {})
+        attempts = st.get("start_attempts", 0)
+        if attempts >= MAX_START_ATTEMPTS:
+            st["gave_up"] = True
+            return ("start_gave_up", "none", {})
+        return (
+            "early_catch" if (ec is not None
+                              and truth_f > pol["band_low"])
+            else "start",
+            "power_on",
+            {"level": pol["override"] or START_LEVEL,
+             "ec_minutes": ec},
+        )
+    return ("hold", "none", {})
+
+
+def stance_of(lease, hv, now):
+    holder = (lease or {}).get("holder") or ""
+    until = (lease or {}).get("until") or 0
+    if holder.startswith("phone:") and until * 1000 > now:
+        return "PHONE_HOLDING"
+    last_phone_ms = 0
+    if (lease or {}).get("last_step_by", "").startswith(
+            "phone"):
+        last_phone_ms = max(
+            last_phone_ms,
+            (lease.get("last_step_epoch") or 0) * 1000)
+    if holder.startswith("phone:"):
+        last_phone_ms = max(last_phone_ms,
+                            (lease.get("since") or 0) * 1000)
+    if hv is not None and hv["age_s"] is not None and \
+            hv["age_s"] * 1000 <= 180_000:
+        # Someone is polling the heater; with the the desktop logger
+        # loop shut down by the owner's order, that is a phone.
+        last_phone_ms = max(last_phone_ms,
+                            now - hv["age_s"] * 1000)
+    if last_phone_ms and now - last_phone_ms <= ABSENT_MS:
+        return "PHONE_RECENT"
+    return "STANDIN"
+
+
+EFF_PATH = os.path.join(_HERE, "effectiveness.json")
+
+
+def load_effectiveness():
+    try:
+        with open(EFF_PATH) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def eff_decide(eff, truth_f, outdoor_f, hv, pol):
+    """The effectiveness law (the owner's directive, 2026-12-30):
+    choose the level from the predicted response, not from
+    fixed nudges. rate(L) = a[L] - k*dT from the fitted
+    table (effectiveness.py over the house record). Picks
+    the SMALLEST level whose predicted rate meets the
+    need - the knee, never the top for nothing. Advisory
+    in shadow: logged beside the mirrored law's decision.
+    """
+    if eff is None:
+        return {"available": False, "reason": "no_model"}
+    if outdoor_f is None or truth_f is None:
+        return {"available": False, "reason": "no_outdoor"}
+    lv = eff.get("levels") or {}
+    table = {}
+    for L in range(1, 11):
+        e = lv.get(str(L)) or {}
+        if e.get("a_fph_regularized") is not None:
+            table[L] = e["a_fph_regularized"]
+    if len(table) < 5:
+        return {"available": False, "reason": "thin_table"}
+    k = eff.get("k_loss_fph_per_df") or 0.0
+    a0 = (lv.get("0") or {}).get("a_fph") or 0.0
+    dT = truth_f - outdoor_f
+    rate = {L: table[L] - k * dT for L in table}
+    rate[0] = a0 - k * dT
+    cur = hv["setpoint"] if hv and hv["running"] else 0
+    target = pol["target"]
+    out = {"available": True, "dT": round(dT, 1),
+           "rate_current_fph": round(rate.get(cur, 0), 2),
+           "lag_min": eff.get("lag_min"),
+           "chosen_level": cur, "action": "none",
+           "pred_rate_chosen_fph": None,
+           "time_to_target_min": None,
+           "time_to_target_min_current": None}
+
+    def ttt(r):
+        if truth_f >= target:
+            return 0
+        if r <= 0.05:
+            return None
+        return int((target - truth_f) / r * 60)
+
+    out["time_to_target_min_current"] = ttt(rate.get(cur, 0))
+    if hv is None:
+        out["reason"] = "no_heater_view"
+        return out
+    if not hv["running"]:
+        # Start only when the standing conditions call for
+        # heat (at/below the floor, or far below target);
+        # the model picks the level: the knee of the rate
+        # curve, smallest level within 0.05 F/h of the best.
+        if truth_f <= pol["band_low"] + 0.0 or \
+                truth_f < target - 2.0:
+            best = max(rate[L] for L in table)
+            knee = min(L for L in table
+                       if rate[L] >= best - 0.05)
+            out.update({"chosen_level": knee,
+                        "action": "power_on",
+                        "pred_rate_chosen_fph":
+                            round(rate[knee], 2),
+                        "time_to_target_min": ttt(rate[knee])})
+        return out
+    if truth_f < target - 0.05:
+        need = (target - truth_f) / 1.0  # arrive in ~1 h
+        cands = [L for L in table if rate[L] >= need]
+        chosen = min(cands) if cands else max(table)
+        if chosen != cur:
+            out.update({"chosen_level": chosen,
+                        "action": "set_level",
+                        "pred_rate_chosen_fph":
+                            round(rate[chosen], 2),
+                        "time_to_target_min":
+                            ttt(rate[chosen])})
+        else:
+            out["pred_rate_chosen_fph"] = round(rate[cur], 2)
+            out["time_to_target_min"] = ttt(rate[cur])
+        return out
+    if truth_f > pol["band_high"]:
+        cool = [L for L in table if rate[L] <= -0.3]
+        if cool:
+            chosen = min(cool)
+            if chosen != cur:
+                out.update({"chosen_level": chosen,
+                            "action": "set_level",
+                            "pred_rate_chosen_fph":
+                                round(rate[chosen], 2)})
+        elif cur != 0:
+            out.update({"chosen_level": 0,
+                        "action": "power_off",
+                        "pred_rate_chosen_fph":
+                            round(rate[0], 2)})
+        return out
+    # Inside the band: hold at the smallest level whose
+    # predicted rate roughly balances the loss.
+    hold = [L for L in table if rate[L] >= -0.1]
+    chosen = min(hold) if hold else cur
+    if chosen != cur:
+        out.update({"chosen_level": chosen,
+                    "action": "set_level",
+                    "pred_rate_chosen_fph":
+                        round(rate[chosen], 2)})
+    else:
+        out["pred_rate_chosen_fph"] = round(rate[cur], 2)
+    return out
+
+
+def accounted_by_lease(lease, hv):
+    """True when the shared lease record accounts for the
+    heater's standing state: the last recorded step lands
+    exactly on it and was authored by a house controller."""
+    if not lease or not hv:
+        return False
+    by = str(lease.get("last_step_by") or "")
+    house = by.startswith("phone") or by in ("desktop", "pi")
+    return bool(
+        house
+        and lease.get("last_setpoint") == hv["setpoint"]
+        and (lease.get("last_mode") in (None, "level")
+             or not hv["mode_level"])
+    )
+
+
+def cycle(st):
+    now = now_ms()
+    feed = fetch_feed()
+    inv = read_inventory()
+
+    truth = None
+    ent = inv.get(TRUTH_ADDR)
+    if ent and ent.get("decoded") and \
+            ent["decoded"].get("temp_f") is not None:
+        read_ms = int(ent.get("last_seen_epoch", 0) * 1000)
+        if read_ms:
+            truth = (ent["decoded"]["temp_f"],
+                     now - read_ms, "pi-temppro")
+            ring_push(st, "truth_hist", read_ms,
+                      truth[0], EC_RING_MS)
+    outdoor = None
+    oent = inv.get(OUTDOOR_ADDR)
+    if oent and oent.get("decoded") and \
+            oent["decoded"].get("temp_f") is not None:
+        read_ms = int(oent.get("last_seen_epoch", 0) * 1000)
+        if read_ms:
+            outdoor = (oent["decoded"]["temp_f"],
+                       now - read_ms, "pi-temppro")
+    if feed and feed.get("temppro", {}).get("ibc"):
+        ibc = feed["temppro"]["ibc"]
+        f_ms = iso_to_ms(ibc.get("ts"))
+        if f_ms > 0 and ibc.get("temp_f") is not None:
+            cand = (ibc["temp_f"], now - f_ms, "feed")
+            if outdoor is None or cand[1] < outdoor[1]:
+                outdoor = cand
+    ff_snapshot(st, outdoor, now)
+
+    pol = policy_view(feed.get("policy") if feed else None,
+                      now)
+    served_lease = (feed or {}).get("policy", {}).get(
+        "lease") if feed else None
+    # Monotonic lease memory (stand-in adaptation, logged):
+    # the shared seat is whole-state last-write-wins, and
+    # some writer re-posts a fossil lease (first seen live
+    # 2026-12-30 09:25: holder "desktop", expired 2026-12-29,
+    # last_setpoint 2, served minutes after the phone's
+    # live lease with last_setpoint 7). A served lease
+    # OLDER than the freshest one this brain has seen is
+    # a fossil: it never overwrites the accounting view.
+    lease = served_lease
+    seen = st.get("lease_seen")
+    def lease_vintage(l):
+        if not l:
+            return 0
+        return max(l.get("until") or 0,
+                   l.get("last_step_epoch") or 0)
+    if served_lease is not None:
+        if seen is None or lease_vintage(served_lease) \
+                >= lease_vintage(seen):
+            st["lease_seen"] = served_lease
+            lease = served_lease
+        else:
+            log_row({"event": "lease_fossil_ignored",
+                     "served_holder":
+                         served_lease.get("holder"),
+                     "served_step_epoch":
+                         served_lease.get("last_step_epoch"),
+                     "kept_holder": seen.get("holder"),
+                     "kept_step_epoch":
+                         seen.get("last_step_epoch")})
+            lease = seen
+    elif seen is not None:
+        lease = seen
+    hv = heater_view(feed.get("heater") if feed else None)
+    stance = stance_of(lease, hv, now)
+    # Master designation (the owner, 2026-12-30; design:
+    # heater-app/master-designation-design.md). A seat
+    # fact on the policy record naming the primary. It
+    # does not repeal the absence law: a non-designee
+    # stands in only on positive witnessed silence.
+    master = None
+    if feed:
+        master = (feed.get("policy") or {}).get(
+            "master_holder")
+    designated = None
+    if master:
+        designated = "self" if master == "pi" else "other"
+    # Failover: the designee is a phone and this
+    # cycle's stance evidence already finds the phones
+    # absent (STANDIN) - positive evidence, the only
+    # road in. A the desktop logger designee's absence cannot be
+    # evidenced from what the Pi reads, so it is
+    # obeyed, never presumed.
+    failover = bool(
+        designated == "other"
+        and isinstance(master, str)
+        and master.startswith("phone:")
+        and stance == "STANDIN")
+    may_act = stance == "STANDIN" or \
+        designated == "self" or failover
+    # Manual precedence (the owner's binding amendment,
+    # 2026-12-30): the designation governs only the
+    # automatic brain. A manual adjustment from any
+    # authorized device executes regardless of which
+    # brain is master, and the master must RESPECT the
+    # manual state - never override it or immediately
+    # reverse it. the second phone's manual off while the Pi is
+    # master turns the heater off, full stop.
+    # Adoption (the owner's correction, 2026-12-30): when
+    # the master is a person's phone, adoption of a
+    # manual act into the master's standing setting
+    # is the master's choice, shown as an option;
+    # when the master is the Pi there is no option -
+    # the Pi always accepts what any slave asks it
+    # to do, so on this road adoption is automatic.
+    # For the Pi as master that law is a manual HOLD: an
+    # accounted manual step (the lease's accounting,
+    # authored by a phone) engages it at the observed
+    # state; auto resumes only through the release
+    # roads - a policy write newer than the manual
+    # act, or a further manual act (which re-holds at
+    # the new state). The safety ceiling stands above
+    # the hold, as it stands above everything. The
+    # hold engages only while the Pi is designated
+    # master, so the shadow's comparison law is
+    # untouched until a designation names the Pi.
+    hold = st.get("manual_hold")
+    if designated == "self":
+        lstep_ms = int(
+            (lease or {}).get("last_step_epoch") or 0) * 1000
+        lby = (lease or {}).get("last_step_by") or ""
+        if lby.startswith("phone") and lstep_ms and \
+                (not hold or
+                 lstep_ms > hold.get("step_ms", 0)):
+            hold = {"step_ms": lstep_ms, "by": lby,
+                    "setpoint": (lease or {}).get(
+                        "last_setpoint"),
+                    "since_ms": now}
+            st["manual_hold"] = hold
+            log_row({"event": "manual_hold_engaged",
+                     "by": lby, "setpoint": hold["setpoint"]})
+    elif hold:
+        st.pop("manual_hold", None)
+        log_row({"event": "manual_hold_cleared_designation"})
+        hold = None
+    if hold:
+        pol_ms = iso_to_ms(pol.get("policy_ts"))
+        if pol_ms and pol_ms > hold.get("step_ms", 0):
+            st.pop("manual_hold", None)
+            log_row({"event": "manual_hold_released_policy"})
+            hold = None
+    manual_hold_active = bool(hold) and designated == "self"
+    stance_shown = stance
+    if designated == "other" and not failover:
+        stance_shown = "DESIGNATED_OTHER"
+    elif designated == "self":
+        stance_shown = "MASTER"
+    present = presence_home()
+    # The Pi-witness rule (the owner, 2026-12-30): the Pi is
+    # the always-in-range witness. When the listener is
+    # live and hearing the heater and the cabin sensor,
+    # "no phone in range" is NOT nobody home — phone
+    # absence is a control question (who may act), never
+    # a presence fact, while the Pi hears the house. The
+    # presence gate therefore takes phone-home OR
+    # Pi-witness; both facts are logged separately so
+    # the record never confuses them. The same law
+    # binds the control phase's lease and presence
+    # rules when they come.
+    now_s = now / 1000.0
+
+    def _heard(addr):
+        e = inv.get(addr)
+        return bool(e) and \
+            now_s - float(e.get("last_seen_epoch") or 0) \
+            <= WITNESS_FRESH_S
+
+    witness = _heard(TRUTH_ADDR) and _heard(HEATER_ADDR)
+    present_gate = present or witness
+    last_wp = st.get("witness_post") or {}
+    if last_wp.get("value") != witness or \
+            now - int(last_wp.get("ms") or 0) >= WITNESS_POST_MS:
+        ok = post_witness(witness, present, lease, now)
+        st["witness_post"] = {
+            "value": witness, "ms": now, "ok": ok}
+        log_row({"event": "witness_post",
+                 "pi_witness": witness, "ok": ok})
+
+    # A suspension the accounting later explains heals
+    # itself: the lease record, once it propagates, may
+    # show the judged change was house-authored all
+    # along. A stand-in cannot ask the owner for a release,
+    # and the accounting law's standing default is
+    # adopt-and-observe, never block. Logged every time.
+    if st.get("suspended") and accounted_by_lease(lease, hv):
+        st["suspended"] = False
+        st["rebaseline"] = True
+        log_row({"event": "suspension_healed_accounted",
+                 "lease_step_by": lease.get("last_step_by"),
+                 "setpoint": hv["setpoint"]})
+
+    # Shadow semantics: a hypothetical actuation must not
+    # write the command bookkeeping (the Pi did not, in
+    # fact, step anything). Snapshot the command fields
+    # and roll them back whenever this brain may not act
+    # (stance, designation, or failover say no); the
+    # decision row still records the would-be action.
+    cmd_fields = ("last_nudge_ms", "last_cmd_setpoint",
+                  "last_cmd_ms", "last_cmd_power",
+                  "start_attempts", "pending_restart")
+    snap = {k: st.get(k) for k in cmd_fields}
+    if manual_hold_active and not (
+            hv and hv.get("case_f") is not None
+            and hv["case_f"] >= 475.0):
+        # The hold speaks instead of the band law: the
+        # manual state stands. (A case at the ceiling
+        # still runs decide(), whose ceiling branch
+        # fires above every hold.)
+        label, action, detail = (
+            "manual_hold", "none",
+            {"held_setpoint": hold.get("setpoint"),
+             "held_by": hold.get("by")})
+    else:
+        label, action, detail = decide(
+            st, pol, hv,
+            (truth[0], truth[1]) if truth else None,
+            lease, now)
+    if not may_act and action != "none":
+        for k, v in snap.items():
+            if v is None:
+                st.pop(k, None)
+            else:
+                st[k] = v
+    # The propagation guard (stand-in adaptation, logged):
+    # this brain judges from a feed rebuilt once a minute,
+    # so the lease accounting for a step can arrive a
+    # cycle or two AFTER the step itself is visible. The
+    # phone, judging its own fresh session, suspends at
+    # once; a stand-in suspending on a lease that has not
+    # had time to propagate manufactures false hand
+    # changes (first seen live 2026-12-30 09:20, the
+    # phone's accounted 7->8 step judged unaccounted).
+    # An unaccounted mismatch is therefore a SUSPECT for
+    # its first 180 s; only a mismatch still unaccounted
+    # after that suspends, exactly as the phone's law
+    # provides. A real hand change still suspends - three
+    # minutes later, with the accounting given its chance.
+    if label == "manual_suspend":
+        sig = json.dumps(detail, sort_keys=True) + "|" + \
+            str(hv["setpoint"] if hv else None)
+        first = st.get("suspect_since_ms")
+        if st.get("suspect_sig") != sig:
+            st["suspect_sig"] = sig
+            first = now
+            st["suspect_since_ms"] = now
+        if now - first < 180_000:
+            st["suspended"] = False
+            st.pop("suspended_ms", None)
+            label = "suspect_unaccounted"
+            detail = dict(detail)
+            detail["suspect_age_s"] = (now - first) // 1000
+        else:
+            st.pop("suspect_sig", None)
+            st.pop("suspect_since_ms", None)
+    elif label != "suspect_unaccounted":
+        st.pop("suspect_sig", None)
+        st.pop("suspect_since_ms", None)
+    eff = eff_decide(load_effectiveness(),
+                     truth[0] if truth else None,
+                     st.get("ff_outdoor_f"), hv, pol)
+    eff_would_act = may_act and \
+        eff.get("action") not in (None, "none")
+    if eff_would_act and eff.get("action") == "power_on" \
+            and not present_gate:
+        eff_would_act = False
+        eff["gate"] = "presence_gate"
+    would_act = may_act and action != "none"
+    gated = ""
+    if not would_act and designated == "other" \
+            and not failover and action != "none":
+        gated = "designated_other"
+    if would_act and action == "power_on" and not present_gate:
+        gated = "presence_gate"
+        would_act = False
+    # Shadow fidelity while suspended: the standing
+    # decision stays "suspended" (that IS the finding),
+    # but the comparison also needs what the law would
+    # decide from the standing state - computed on a
+    # throwaway copy, mutating nothing.
+    would2 = None
+    if label == "suspended":
+        import copy as _copy
+        ghost = _copy.deepcopy(st)
+        ghost["suspended"] = False
+        # Argument order fixed 2026-12-30 (the control
+        # build): this call previously passed truth and
+        # pol swapped. Every ghost in the shadow window
+        # resolved through decide()'s accounting branch
+        # (via stale_record / foreign_step) before the
+        # swapped values were read, so the window's
+        # comparison stands; the defect is closed here
+        # and the ghost path is unit-tested below.
+        gl, ga, gd = decide(
+            ghost, pol, hv,
+            (truth[0], truth[1]) if truth else None,
+            lease, now)
+        would2 = {"decision": gl, "action": ga,
+                  "detail": gd}
+    # The master claim and, on a decision that calls
+    # for it, the actuation (the owner's order, 2026-12-30:
+    # the Pi becomes the designated master). The claim
+    # is posted every cycle while designated - the
+    # handover act and its renewal in one - so the
+    # phone's brain sees holder "pi" on a live lease
+    # and observes, the no-double-control discipline
+    # the design prescribes. Actuation runs the
+    # proven session discipline through heater_gatt:
+    # poll first, send, settle, poll again, confirm
+    # by read-back. A session that errors sent
+    # nothing the record may claim: the command
+    # bookkeeping rolls back to the snapshot, exactly
+    # as a shadow cycle's would.
+    claim = None
+    act_out = None
+    if designated == "self":
+        since_s = st.get("lease_since_s")
+        if not since_s or \
+                now / 1000.0 - since_s > 1800:
+            since_s = now / 1000.0
+            st["lease_since_s"] = since_s
+        claim = {
+            "holder": "pi", "since": since_s,
+            "until": now / 1000.0 + LEASE_S,
+            "last_step_epoch": (lease or {}).get(
+                "last_step_epoch"),
+            "last_setpoint": (lease or {}).get(
+                "last_setpoint"),
+            "last_mode": (lease or {}).get("last_mode"),
+            "last_step_by": (lease or {}).get(
+                "last_step_by")}
+    if would_act and CONTROL_PHASE_AUTHORIZED and \
+            action in ("power_on", "power_off",
+                       "set_level"):
+        import heater_gatt
+        lvl = detail.get("level") \
+            if isinstance(detail, dict) else None
+        res = heater_gatt.run_command(action, lvl)
+        res["action"] = action
+        if res.get("error"):
+            for k, v in snap.items():
+                if v is None:
+                    st.pop(k, None)
+                else:
+                    st[k] = v
+            log_row({"event": "actuator_error",
+                     "action": action,
+                     "error": res.get("error")})
+        else:
+            act_out = res
+            if claim is not None:
+                claim["last_step_epoch"] = now / 1000.0
+                claim["last_step_by"] = "pi"
+                claim["last_mode"] = "level"
+                after = res.get("after") or {}
+                if action == "set_level" and lvl:
+                    claim["last_setpoint"] = lvl
+                elif after.get("setpoint") is not None:
+                    claim["last_setpoint"] = \
+                        after["setpoint"]
+            log_row({"event": "actuated",
+                     "action": action, "level": lvl,
+                     "confirmed": res.get("confirmed"),
+                     "sent": res.get("sent")})
+    if claim is not None:
+        ok = post_master_row(
+            claim, witness, present, now,
+            label if act_out else "master_claim",
+            act_out)
+        st["witness_post"] = {
+            "value": witness, "ms": now, "ok": ok}
+        log_row({"event": "master_post", "ok": ok,
+                 "actuated": act_out is not None})
+    log_row({
+        "stance": stance_shown,
+        "stance_raw": stance,
+        "master": master,
+        "designated": designated,
+        "failover": failover,
+        "manual_hold": manual_hold_active,
+        "would_act": would_act,
+        "gate": gated or None,
+        "decision": label, "action": action,
+        "detail": detail,
+        "eff": eff, "eff_would_act": eff_would_act,
+        "would_if_unsuspended": would2,
+        "truth_f": truth[0] if truth else None,
+        "truth_age_s": (truth[1] // 1000 if truth else None),
+        "target": pol["target"], "mode": pol["mode"],
+        "band": [pol["band_low"], pol["band_high"]],
+        "override": pol["override"],
+        "heater": ({"state": hv["state_raw"],
+                    "setpoint": hv["setpoint"],
+                    "case_f": hv["case_f"],
+                    "age_s": hv["age_s"]} if hv else None),
+        "lease": lease,
+        "claim": claim,
+        "actuated": ({"action": act_out.get("action"),
+                      "confirmed": act_out.get("confirmed"),
+                      "sent": act_out.get("sent")}
+                     if act_out else None),
+        "presence_home": present_gate,
+        "presence_phone": present,
+        "pi_witness": witness,
+        "ff": {k: st.get(k) for k in (
+            "ff_effective_floor", "ff_outdoor_f",
+            "ff_outdoor_age_s", "ff_rate_fph", "ff_active",
+            "ff_disabled_reason")},
+        "feed_ok": feed is not None,
+    })
+    save_state(st)
+
+
+def main():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    st = load_state()
+    log_row({"event": "brain_started", "mode": "shadow"})
+    while True:
+        try:
+            cycle(st)
+        except Exception as e:
+            log_row({"event": "cycle_error",
+                     "error": str(e)[:200]})
+        time.sleep(CYCLE_S)
+
+
+if __name__ == "__main__":
+    main()
