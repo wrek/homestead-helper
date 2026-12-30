@@ -30,7 +30,19 @@ import asyncio
 import time
 from datetime import datetime
 
-HEATER_ADDR = "00:00:00:00:00:10"
+import piconfig
+
+# The address resolves through the configuration
+# layer, like every other module's. (The defect
+# this fixes, live 2026-12-30: this module kept
+# the source placeholder as a directly-used
+# constant while brain.py resolved its own copy -
+# every actuation attempt dialed a nonexistent
+# address and the heater ran uncontrolled while
+# the brain logged actuator_error rows.)
+piconfig.load()
+HEATER_ADDR = piconfig.heater_addr(
+    "00:00:00:00:00:10")
 SVC_UUID = "0000bd39-0000-1000-8000-00805f9b34fb"
 WRITE_UUID = "0000bdf7-0000-1000-8000-00805f9b34fb"
 NOTIFY_UUID = "0000bdf8-0000-1000-8000-00805f9b34fb"
@@ -228,24 +240,36 @@ async def _poll_only():
     return await _session(work)
 
 
+def _run_sync(coro_factory):
+    """One session, retried once on a session-level
+    failure (the standing retry law: a couple of
+    tries before giving up - GATT connects from
+    this box fail intermittently under the
+    listener's active scanning, and a single
+    attempt's failure is not a finding)."""
+    last = None
+    for _attempt in (1, 2):
+        try:
+            r = asyncio.run(coro_factory())
+        except Exception as e:
+            r = {"before": None, "after": None,
+                 "sent": [], "confirmed": False,
+                 "error": "session_%s" % str(e)[:120]}
+        if not str(r.get("error") or "").startswith(
+                "session_"):
+            return r
+        last = r
+    return last
+
+
 def run_command(action, level=None):
     """Synchronous road for the brain's cycle.
     Returns the session record; never raises."""
-    try:
-        return asyncio.run(_run_command(action, level))
-    except Exception as e:
-        return {"before": None, "after": None, "sent": [],
-                "confirmed": False,
-                "error": "session_%s" % str(e)[:120]}
+    return _run_sync(lambda: _run_command(action, level))
 
 
 def poll_only():
-    try:
-        return asyncio.run(_poll_only())
-    except Exception as e:
-        return {"before": None, "after": None, "sent": [],
-                "confirmed": False,
-                "error": "session_%s" % str(e)[:120]}
+    return _run_sync(_poll_only)
 
 
 if __name__ == "__main__":
