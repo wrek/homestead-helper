@@ -111,6 +111,39 @@ BAND_HALF_F = 2.0
 # between the band top and the margin the
 # step-down stands.
 CUT_MARGIN_F = 3.0
+# Chad's companion ruling (2026-12-30): "you can
+# also start it at 5 or 10 if needed to catch
+# up." The full range is the master's immediate
+# choice in both directions. "Needed to catch
+# up" is judged at light time by the cabin's
+# deficit below the band floor: 4.0 F or more
+# under -> start at 10; 2.0 F or more under ->
+# start at 5; an early catch projected to reach
+# the floor within 15 minutes (a fast fall) ->
+# start at 5; otherwise the standing start
+# level. The thresholds are named in the landed
+# report for Chad to correct.
+CATCHUP_HIGH_DEFICIT_F = 4.0
+CATCHUP_MID_DEFICIT_F = 2.0
+CATCHUP_EC_MINUTES = 15
+
+
+def start_level_for(truth_f, band_low, ec_minutes,
+                    override):
+    """The level a start lights at (Chad's
+    catch-up ruling, 2026-12-30). An override
+    still names its own level."""
+    if override is not None:
+        return override, "override"
+    deficit = band_low - truth_f
+    if deficit >= CATCHUP_HIGH_DEFICIT_F:
+        return 10, "catchup_deficit_high"
+    if deficit >= CATCHUP_MID_DEFICIT_F:
+        return 5, "catchup_deficit_mid"
+    if ec_minutes is not None and \
+            ec_minutes <= CATCHUP_EC_MINUTES:
+        return 5, "catchup_fast_fall"
+    return START_LEVEL, "standard"
 DAY_TARGET_DEFAULT = 71.0
 NIGHT_TARGET_DEFAULT = 68.0
 
@@ -733,13 +766,16 @@ def decide(st, pol, hv, truth, lease, now):
         if attempts >= MAX_START_ATTEMPTS:
             st["gave_up"] = True
             return ("start_gave_up", "none", {})
+        lvl, basis = start_level_for(
+            truth_f, pol["band_low"], ec,
+            pol["override"])
         return (
             "early_catch" if (ec is not None
                               and truth_f > pol["band_low"])
             else "start",
             "power_on",
-            {"level": pol["override"] or START_LEVEL,
-             "ec_minutes": ec},
+            {"level": lvl, "ec_minutes": ec,
+             "start_basis": basis},
         )
     return ("hold", "none", {})
 
