@@ -1106,6 +1106,43 @@ def accounted_by_lease(lease, hv):
     )
 
 
+def phone_window_update(st, lease, now):
+    """Chad's temporary-window law (2026-12-31): "Whenever
+    I set the temperature with the phone that is to be
+    considered temporary... Whatever the phone does should
+    be active for 15 minutes until the Pi can take back
+    over." A lease-signed phone act opens (or refreshes) a
+    15-minute window from the act's own timestamp. During
+    the window the phone's setting stands and this brain
+    does not adopt it, judge it, or govern against it; its
+    own expectation is untouched. At expiry the caller
+    syncs the expectation to the unit as it stands - a
+    takeover sync, recorded - and governing resumes from
+    the brain's own law and the live truth. Mastership is
+    never involved. Returns (opened, expired): opened is
+    the lease dict when a new act opened/refreshed the
+    window this cycle; expired is True on the first cycle
+    past the window's end."""
+    opened = None
+    lse_ms = int(((lease or {}).get("last_step_epoch")
+                  or 0) * 1000)
+    lsb = str((lease or {}).get("last_step_by") or "")
+    if lsb.startswith("phone") and \
+            lse_ms > int(st.get("phone_win_seen_ms", 0)):
+        st["phone_win_seen_ms"] = lse_ms
+        st["phone_win_until_ms"] = lse_ms + 900_000
+        st["phone_win_by"] = lsb
+        st["phone_win_level"] = (lease or {}).get(
+            "last_setpoint")
+        opened = lease
+    expired = False
+    until = int(st.get("phone_win_until_ms", 0))
+    if until and now >= until:
+        expired = True
+        st["phone_win_until_ms"] = 0
+    return opened, expired
+
+
 def cycle(st):
     now = now_ms()
     feed = fetch_feed()
@@ -1308,6 +1345,27 @@ def cycle(st):
                  "lease_step_by": lease.get("last_step_by"),
                  "setpoint": hv["setpoint"]})
 
+    # The temporary-window bookkeeping (Chad, 2026-12-31).
+    win_opened, win_expired = phone_window_update(
+        st, lease, now)
+    if win_opened is not None:
+        log_row({"event": "phone_window_open",
+                 "by": st.get("phone_win_by"),
+                 "level": st.get("phone_win_level"),
+                 "until_ms": st.get("phone_win_until_ms")})
+    if win_expired:
+        if hv:
+            st["last_cmd_power"] = \
+                "on" if hv["running"] else "off"
+            st["last_cmd_setpoint"] = hv["setpoint"]
+            st["last_confirmed_ms"] = now
+        log_row({"event": "phone_window_expired",
+                 "phone_level": st.get("phone_win_level"),
+                 "hv_setpoint": hv["setpoint"] if hv
+                 else None,
+                 "synced": bool(hv)})
+    phone_window = bool(st.get("phone_win_until_ms"))
+
     # Shadow semantics: a hypothetical actuation must not
     # write the command bookkeeping (the Pi did not, in
     # fact, step anything). Snapshot the command fields
@@ -1330,13 +1388,16 @@ def cycle(st):
     # four minutes; a failed poll changes nothing.
     global LAST_POLL_MS
     if designated == "self" and not st.get("suspended") \
+            and not phone_window \
             and (hv is None or hv.get("age_s") is None
                  or hv["age_s"] > 180) \
             and now - LAST_POLL_MS >= 240_000:
         LAST_POLL_MS = now
         try:
             import heater_gatt
-            ok, polled = heater_gatt.poll_only()
+            res = heater_gatt.poll_only()
+            ok = bool(res and res.get("confirmed"))
+            polled = res.get("before") if ok else None
         except Exception:
             ok, polled = False, None
         log_row({"event": "self_poll", "ok": bool(ok)})
@@ -1345,7 +1406,21 @@ def cycle(st):
             OWN_HV["ms"] = now
             hv = dict(OWN_HV["view"], age_s=0)
             post_heater_state(polled, now)
-    if manual_hold_active and not (
+    if phone_window and not (
+            hv and hv.get("case_f") is not None
+            and hv["case_f"] >= 475.0):
+        # The phone's setting stands for its window.
+        # No accounting, no adoption, no governing
+        # against it; the expectation stays this
+        # brain's own. (A case at the ceiling still
+        # runs decide(), whose cut fires above every
+        # hold - safety outranks the window.)
+        label, action, detail = (
+            "phone_window_hold", "none",
+            {"phone_level": st.get("phone_win_level"),
+             "by": st.get("phone_win_by"),
+             "until_ms": st.get("phone_win_until_ms")})
+    elif manual_hold_active and not (
             hv and hv.get("case_f") is not None
             and hv["case_f"] >= 475.0):
         # The hold speaks instead of the band law: the
@@ -1361,6 +1436,14 @@ def cycle(st):
             st, pol, hv,
             (truth[0], truth[1]) if truth else None,
             lease, now)
+        if phone_window and label == "manual_suspend":
+            label, action, detail = (
+                "phone_window_hold", "none",
+                {"phone_level": st.get("phone_win_level"),
+                 "by": st.get("phone_win_by"),
+                 "classified": "accounting_during_window"})
+            st["suspended"] = False
+            st.pop("suspended_ms", None)
     if not may_act and action != "none":
         for k, v in snap.items():
             if v is None:
