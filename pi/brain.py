@@ -640,6 +640,7 @@ def heater_view(feed_heater, now):
 
 
 OWN_HV = {"view": None, "ms": 0}
+LAST_POLL_MS = 0
 
 
 def own_hv_view(after):
@@ -1271,6 +1272,33 @@ def cycle(st):
                   "last_cmd_ms", "last_cmd_power",
                   "start_attempts", "pending_restart")
     snap = {k: st.get(k) for k in cmd_fields}
+    # The master's own eyes (2026-12-30, Pi 1.2.4):
+    # when the shared heater picture has gone stale
+    # and this brain is the designated master, it
+    # polls the unit itself - a read-only session,
+    # no command frames - seats the poll as its own
+    # freshest view, and posts the state row, so a
+    # dark poller or a quiet night can no longer
+    # starve the master into governing blind or
+    # freezing on a corpse. At most one poll per
+    # four minutes; a failed poll changes nothing.
+    global LAST_POLL_MS
+    if designated == "self" and not st.get("suspended") \
+            and (hv is None or hv.get("age_s") is None
+                 or hv["age_s"] > 180) \
+            and now - LAST_POLL_MS >= 240_000:
+        LAST_POLL_MS = now
+        try:
+            import heater_gatt
+            ok, polled = heater_gatt.poll_only()
+        except Exception:
+            ok, polled = False, None
+        log_row({"event": "self_poll", "ok": bool(ok)})
+        if ok and polled:
+            OWN_HV["view"] = own_hv_view(polled)
+            OWN_HV["ms"] = now
+            hv = dict(OWN_HV["view"], age_s=0)
+            post_heater_state(polled, now)
     if manual_hold_active and not (
             hv and hv.get("case_f") is not None
             and hv["case_f"] >= 475.0):
