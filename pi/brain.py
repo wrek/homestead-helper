@@ -88,6 +88,7 @@ PRIMARY_PHONE_MAC = "00:00:00:00:00:40"
 import piconfig
 FEED_URL = piconfig.feed_url(FEED_URL)
 TRUTH_ADDR = piconfig.sensor_addr("indoor", TRUTH_ADDR)
+BANK_ADDR = piconfig.victron_addr("home", "00:00:00:00:00:20")
 OUTDOOR_ADDR = piconfig.sensor_addr("outdoor", OUTDOOR_ADDR)
 HEATER_ADDR = piconfig.heater_addr(HEATER_ADDR)
 PRIMARY_PHONE_IP, PRIMARY_PHONE_MAC = piconfig.presence_phone(
@@ -98,6 +99,11 @@ FUEL_FAULT = "E02"
 START_LEVEL = 3
 MAX_START_ATTEMPTS = 3
 STALE_TRUTH_MS = 600_000
+# Chad's backup-truth calibration (2026-12-31): the
+# cabin-two battery temperature sensor "reads a little
+# high so it needs to have 5 degrees removed from it."
+# One named constant; adjusted here only.
+BATTERY_TRUTH_OFFSET_F = 5.0
 NUDGE_MIN_MS = 300_000
 EXPECT_STALE_MS = 900_000
 ABSENT_MS = 900_000
@@ -1106,6 +1112,50 @@ def accounted_by_lease(lease, hv):
     )
 
 
+def resolve_truth(inv, now):
+    """Cabin truth with Chad's backup law (2026-12-31):
+    the TempPro is primary; when it cannot be reached -
+    stale beyond the same STALE_TRUTH_MS that freezes
+    the loop - the cabin-two battery temperature (the
+    home bank Victron sense, plausibility-gated decode
+    only) stands in, corrected by
+    BATTERY_TRUTH_OFFSET_F. When the TempPro is heard
+    again it is primary again, by the same freshness
+    test. Returns (truth, meta): truth is the governing
+    (value_f, age_ms, source) tuple or None; meta
+    carries the source and, on the backup, the raw
+    battery reading, so no record ever presents the
+    backup as the primary's reading. When both are
+    stale the primary's stale tuple stands, so the
+    freeze names the primary; the freeze itself now
+    requires BOTH sources unreachable."""
+    primary = None
+    ent = inv.get(TRUTH_ADDR)
+    if ent and ent.get("decoded") and \
+            ent["decoded"].get("temp_f") is not None:
+        read_ms = int(ent.get("last_seen_epoch", 0) * 1000)
+        if read_ms:
+            primary = (ent["decoded"]["temp_f"],
+                       now - read_ms, "pi-temppro")
+    if primary is not None and \
+            primary[1] <= STALE_TRUTH_MS:
+        return primary, {"src": "pi-temppro"}
+    bent = inv.get(BANK_ADDR)
+    if bent and bent.get("decoded") and \
+            bent["decoded"].get("decode") == "ok" and \
+            bent["decoded"].get("temp_f") is not None:
+        bread_ms = int(bent.get("last_seen_epoch", 0)
+                       * 1000)
+        if bread_ms and now - bread_ms <= STALE_TRUTH_MS:
+            raw = bent["decoded"]["temp_f"]
+            return (raw - BATTERY_TRUTH_OFFSET_F,
+                    now - bread_ms, "victron-batt-backup"), \
+                {"src": "victron-batt-backup", "raw_f": raw}
+    if primary is not None:
+        return primary, {"src": "pi-temppro"}
+    return None, {"src": None}
+
+
 def phone_window_update(st, lease, now):
     """Chad's temporary-window law (2026-12-31): "Whenever
     I set the temperature with the phone that is to be
@@ -1148,16 +1198,22 @@ def cycle(st):
     feed = fetch_feed()
     inv = read_inventory()
 
-    truth = None
-    ent = inv.get(TRUTH_ADDR)
-    if ent and ent.get("decoded") and \
-            ent["decoded"].get("temp_f") is not None:
-        read_ms = int(ent.get("last_seen_epoch", 0) * 1000)
-        if read_ms:
-            truth = (ent["decoded"]["temp_f"],
-                     now - read_ms, "pi-temppro")
-            ring_push(st, "truth_hist", read_ms,
-                      truth[0], EC_RING_MS)
+    truth, truth_meta = resolve_truth(inv, now)
+    if truth is not None:
+        ring_push(st, "truth_hist",
+                  now - truth[1], truth[0], EC_RING_MS)
+    on_backup = truth_meta.get("src") == \
+        "victron-batt-backup"
+    if on_backup and not st.get("truth_on_backup"):
+        log_row({"event": "truth_fallback_engaged",
+                 "raw_batt_f": truth_meta.get("raw_f"),
+                 "corrected_f": truth[0],
+                 "offset_f": BATTERY_TRUTH_OFFSET_F})
+    if not on_backup and st.get("truth_on_backup") \
+            and truth is not None:
+        log_row({"event": "truth_primary_restored",
+                 "temp_f": truth[0]})
+    st["truth_on_backup"] = on_backup
     outdoor = None
     oent = inv.get(OUTDOOR_ADDR)
     if oent and oent.get("decoded") and \
@@ -1406,6 +1462,49 @@ def cycle(st):
             OWN_HV["ms"] = now
             hv = dict(OWN_HV["view"], age_s=0)
             post_heater_state(polled, now)
+    # Actuator-error reconciliation: while a past
+    # actuation's outcome is uncertain, ask the unit
+    # (a read-only poll) and seat the answer as this
+    # brain's own view; the expectation reconciles to
+    # the unit as it stands BEFORE the accounting
+    # judges the difference - the brain's own landed
+    # step must never read as a foreign hand. Bounded:
+    # three failed polls hand the question back to the
+    # ordinary accounting.
+    ae = st.get("act_error")
+    if ae and designated == "self":
+        LAST_POLL_MS = now
+        try:
+            import heater_gatt
+            res = heater_gatt.poll_only()
+            ok = bool(res and res.get("confirmed"))
+            polled = res.get("before") if ok else None
+        except Exception:
+            ok, polled = False, None
+        log_row({"event": "act_error_poll", "ok": ok})
+        if ok and polled:
+            OWN_HV["view"] = own_hv_view(polled)
+            OWN_HV["ms"] = now
+            hv = dict(OWN_HV["view"], age_s=0)
+            st["last_cmd_power"] = \
+                "on" if polled.get("running") else "off"
+            st["last_cmd_setpoint"] = \
+                polled.get("setpoint")
+            st["last_confirmed_ms"] = now
+            log_row({"event":
+                     "actuator_error_reconciled",
+                     "wanted_level": ae.get("level"),
+                     "polled_setpoint":
+                         polled.get("setpoint"),
+                     "landed": polled.get("setpoint")
+                     == ae.get("level")})
+            st.pop("act_error", None)
+        else:
+            ae["tries"] = int(ae.get("tries", 0)) + 1
+            if ae["tries"] >= 3:
+                log_row({"event":
+                         "actuator_error_reconcile_gave_up"})
+                st.pop("act_error", None)
     if phone_window and not (
             hv and hv.get("case_f") is not None
             and hv["case_f"] >= 475.0):
@@ -1574,6 +1673,18 @@ def cycle(st):
             log_row({"event": "actuator_error",
                      "action": action,
                      "error": res.get("error")})
+            # The frame may have landed before the
+            # session died (first seen live 2026-12-31
+            # 10:57: a 6-to-5 step obeyed by the unit,
+            # errored on the brain's side, rolled back
+            # here to expecting 6, then judged as a
+            # foreign hand change and suspended on).
+            # The expectation is therefore uncertain
+            # until the unit itself is asked; the next
+            # cycle reconciles before accounting judges.
+            st["act_error"] = {"action": action,
+                               "level": lvl,
+                               "ms": now, "tries": 0}
         else:
             act_out = res
             if claim is not None:
@@ -1623,6 +1734,8 @@ def cycle(st):
         "would_if_unsuspended": would2,
         "truth_f": truth[0] if truth else None,
         "truth_age_s": (truth[1] // 1000 if truth else None),
+        "truth_src": truth_meta.get("src"),
+        "truth_raw_f": truth_meta.get("raw_f"),
         "target": pol["target"], "mode": pol["mode"],
         "band": [pol["band_low"], pol["band_high"]],
         "override": pol["override"],
