@@ -597,7 +597,7 @@ def policy_view(feed_policy, now):
     }
 
 
-def heater_view(feed_heater):
+def heater_view(feed_heater, now):
     if not feed_heater:
         return None
     state = (feed_heater.get("state") or "").lower()
@@ -610,6 +610,21 @@ def heater_view(feed_heater):
         import re
         m = re.search(r"e-?(\d+)", state)
         fault = f"E{m.group(1).zfill(2)}" if m else "E??"
+    # The age is computed HERE, from the row's own
+    # timestamp against this clock - never taken
+    # from the feed's served age_s. That field is
+    # computed by the feed builder at build time;
+    # the night the builder died (2026-12-30, feed
+    # frozen 19:25:48), the served age stayed small
+    # forever, the stale gate never fired, and this
+    # brain governed - and stepped over a manual
+    # command - on a heater picture 45 minutes old.
+    # A row's ts cannot lie about its age.
+    ts_ms = iso_to_ms(feed_heater.get("ts"))
+    if ts_ms > 0:
+        age_s = max(0, (now - ts_ms) // 1000)
+    else:
+        age_s = feed_heater.get("age_s")
     return {
         "running": running and not turning_off,
         "off": (not running) and not turning_off,
@@ -619,10 +634,37 @@ def heater_view(feed_heater):
         "setpoint": feed_heater.get("setpoint"),
         "case_f": feed_heater.get("case_temp_f"),
         "error": error, "fault": fault,
-        "age_s": feed_heater.get("age_s"),
+        "age_s": age_s,
         "state_raw": feed_heater.get("state"),
     }
 
+
+OWN_HV = {"view": None, "ms": 0}
+
+
+def own_hv_view(after):
+    """The view shape, built from this brain's own
+    confirmed session state (the actuation's
+    after-poll): the freshest heater picture the
+    master can hold, seated by the actuation path
+    and preferred over the feed while fresher -
+    the feed lags the master's own acts by its
+    builders' cadence."""
+    if not after:
+        return None
+    return {
+        "running": bool(after.get("running")),
+        "off": bool(after.get("off")),
+        "turning_off": bool(after.get("turning_off")),
+        "igniting": False,
+        "mode_level": after.get("mode_name") == "level",
+        "setpoint": after.get("setpoint"),
+        "case_f": after.get("case_f"),
+        "error": bool(after.get("error")),
+        "fault": after.get("fault"),
+        "age_s": 0,
+        "state_raw": after.get("label"),
+    }
 
 def decide(st, pol, hv, truth, lease, now):
     """The phone's decide(), ported. truth: (f, age_ms)
@@ -1085,7 +1127,13 @@ def cycle(st):
             lease = seen
     elif seen is not None:
         lease = seen
-    hv = heater_view(feed.get("heater") if feed else None)
+    hv = heater_view(feed.get("heater") if feed else None, now)
+    if OWN_HV["view"] is not None and \
+            now - OWN_HV["ms"] <= 180_000:
+        own_age = (now - OWN_HV["ms"]) // 1000
+        if hv is None or hv.get("age_s") is None or \
+                own_age <= hv["age_s"]:
+            hv = dict(OWN_HV["view"], age_s=own_age)
     stance = stance_of(lease, hv, now)
     # Master designation (the owner, 2026-12-30; design:
     # heater-app/master-designation-design.md). A seat
@@ -1385,6 +1433,8 @@ def cycle(st):
                      "action": action, "level": lvl,
                      "confirmed": res.get("confirmed"),
                      "sent": res.get("sent")})
+            OWN_HV["view"] = own_hv_view(res.get("after"))
+            OWN_HV["ms"] = now
             if res.get("after"):
                 hs_ok = post_heater_state(
                     res["after"], now)
