@@ -262,6 +262,17 @@ def _run_sync(coro_factory):
     return last
 
 
+# Panel behavior, the owner's ground truth
+# (2026-12-30, observed at the unit): a level or
+# power command from this actuator WAKES the
+# heater's display - the panel lights when a
+# change command lands. A lit panel in the
+# evening is therefore the expected shadow of
+# the master stepping the unit, not a fault and
+# not a held connection (sessions here are
+# per-command and closed; nothing in the frame
+# set addresses a display characteristic). The
+# next panel question starts from this fact.
 def run_command(action, level=None):
     """Synchronous road for the brain's cycle.
     Returns the session record; never raises."""
