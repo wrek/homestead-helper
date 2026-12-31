@@ -840,6 +840,46 @@ def decide(st, pol, hv, truth, lease, now):
                 floored = True
         target = pol["override"] if pol["override"] is not \
             None else demand
+        # The deficit ceiling (Chad, 2026-12-31):
+        # "If it's in the band, there's no reason for
+        # it to be on level 10." The standing level is
+        # re-judged every cycle against the deficit
+        # below target, in the catch-up table's
+        # spirit: a deficit of 4 F or more justifies
+        # the full level, 2 F or more justifies 7, and
+        # inside ~2 F of target the holding level is
+        # 5 - enough to maintain the climb without
+        # blasting past it. A level above its ceiling
+        # by 3 or more is a mis-set level (an adopted
+        # run, a stale catch-up) and corrects directly
+        # to the ceiling in one actuation; above by
+        # 1-2, the demand walks down toward the
+        # ceiling instead of up or holding. The
+        # up-walk never applies while the standing
+        # level stands above its ceiling. The other
+        # side needs no separate rule: if the cabin
+        # stalls or falls at the holding level, the
+        # deficit widens, the ceiling rises with it
+        # (5 to 7 to 10), and the demand steps back
+        # up - the same table governs both directions.
+        # Gated to the at-or-under-target region (the
+        # over-target descent keeps its own law) and
+        # never under a manual override, and an
+        # active feed-forward floor is never cut.
+        ceilinged = False
+        if pol["override"] is None and \
+                truth_f <= pol["target"] + HOLD_DEADBAND_F:
+            deficit = pol["target"] - truth_f
+            ceiling = 10 if deficit >= 4.0 else \
+                7 if deficit >= 2.0 else 5
+            if setp > ceiling:
+                ceilinged = True
+                if setp - ceiling >= 3:
+                    target = ceiling
+                else:
+                    target = min(target, setp - 1)
+                if floored:
+                    target = max(target, demand)
         # Chad's standing law (2026-12-30): "0 IS
         # ALWAYS an option on the heater." Level 0 -
         # off - is an available actuation choice in
@@ -864,9 +904,15 @@ def decide(st, pol, hv, truth, lease, now):
             st["last_cmd_ms"] = now
             label = ("override_set" if pol["override"]
                      is not None else
-                     "ff_floor" if floored else "band_nudge")
-            return (label, "set_level",
-                    {"level": clamped, "from": setp})
+                     "deficit_ceiling_down" if ceilinged
+                     else "ff_floor" if floored
+                     else "band_nudge")
+            detail = {"level": clamped, "from": setp}
+            if ceilinged:
+                detail["deficit_f"] = round(
+                    pol["target"] - truth_f, 1)
+                detail["ceiling"] = ceiling
+            return (label, "set_level", detail)
         return ("hold", "none", {})
 
     if hv["turning_off"]:
