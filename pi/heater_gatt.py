@@ -287,6 +287,9 @@ if __name__ == "__main__":
     import json
     import sys
     if len(sys.argv) > 1 and sys.argv[1] == "poll":
-        print(json.dumps(poll_only(), indent=1))
+        print(json.dumps(poll_only()))
+    elif len(sys.argv) > 2 and sys.argv[1] == "command":
+        lvl = int(sys.argv[3]) if len(sys.argv) > 3 else None
+        print(json.dumps(run_command(sys.argv[2], lvl)))
     else:
-        print("usage: heater_gatt.py poll")
+        print("usage: heater_gatt.py poll|command <action> [level]")

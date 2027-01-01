@@ -61,6 +61,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -1198,31 +1199,66 @@ def is_manual_step(by):
     return by == "phone-app"
 
 
-def gatt_guarded(fn, timeout_s=45):
-    """Run a heater_gatt call under a hard wall-clock
-    bound. The 2026-12-31 stall: cycle() blocked for
-    over four hours inside a GATT call against a
-    wedged Bluetooth adapter - asyncio's own timeout
-    never fired below the dbus layer, the process
-    stayed alive, and no cycle_error could be logged
-    because the loop never returned. A guarded call
-    that times out returns None and the cycle moves
-    on; the wedged worker thread is abandoned, not
-    awaited. Callers treat None as a failed call,
-    which is what a wedged radio is."""
-    import concurrent.futures
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        return ex.submit(fn).result(timeout=timeout_s)
-    except Exception:
-        try:
-            log_row({"event": "gatt_timeout",
-                     "call": getattr(fn, "__name__", "?")})
-        except Exception:
-            pass
+def _parse_session_output(out):
+    """The last JSON line of a GATT child's output, or
+    None. Pure, so the law suite can hold it."""
+    if not out:
         return None
-    finally:
-        ex.shutdown(wait=False)
+    for line in reversed(out.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except Exception:
+                return None
+    return None
+
+
+def gatt_session(mode, action=None, level=None):
+    """One GATT session in a CHILD PROCESS, under a
+    hard wall-clock bound - the session's whole life
+    (its bus connection above all) dies with the
+    child, by construction.
+
+    Two failures taught this shape. The 2026-12-31
+    16:38 stall: an in-process GATT call blocked for
+    four hours below asyncio's timeout layer against
+    a wedged adapter. And the same night's dbus
+    bloat: every in-process session left its system-
+    bus connection open inside this process after
+    the session ended - subscribed, never read again
+    - and the daemon queued BlueZ's signal traffic
+    for each corpse until dbus-daemon held over a
+    gigabyte (measured: the oldest corpse carried
+    53,556 queued messages / 12.4 MB, peak == current,
+    nothing ever drained). A child process cannot
+    leave either failure behind: a timeout kills it,
+    and its connections close with it. Callers treat
+    None as a failed call, which is what a wedged
+    radio is."""
+    import subprocess
+    args = [sys.executable,
+            os.path.join(_HERE, "heater_gatt.py"), mode]
+    if action is not None:
+        args.append(action)
+    if level is not None:
+        args.append(str(level))
+    try:
+        r = subprocess.run(args, capture_output=True,
+                           text=True, timeout=50)
+        res = _parse_session_output(r.stdout)
+        if res is None:
+            log_row({"event": "gatt_failed",
+                     "mode": mode,
+                     "rc": r.returncode})
+        return res
+    except subprocess.TimeoutExpired:
+        log_row({"event": "gatt_timeout", "mode": mode})
+        return None
+    except Exception as e:
+        log_row({"event": "gatt_failed", "mode": mode,
+                 "error": str(e)[:120]})
+        return None
 
 
 def phone_window_update(st, lease, now):
@@ -1548,8 +1584,7 @@ def cycle(st):
             and now - LAST_POLL_MS >= 240_000:
         LAST_POLL_MS = now
         try:
-            import heater_gatt
-            res = gatt_guarded(heater_gatt.poll_only)
+            res = gatt_session("poll")
             ok = bool(res and res.get("confirmed"))
             polled = res.get("before") if ok else None
         except Exception:
@@ -1573,8 +1608,7 @@ def cycle(st):
     if ae and designated == "self":
         LAST_POLL_MS = now
         try:
-            import heater_gatt
-            res = gatt_guarded(heater_gatt.poll_only)
+            res = gatt_session("poll")
             ok = bool(res and res.get("confirmed"))
             polled = res.get("before") if ok else None
         except Exception:
@@ -1757,15 +1791,13 @@ def cycle(st):
     if would_act and CONTROL_PHASE_AUTHORIZED and \
             action in ("power_on", "power_off",
                        "set_level"):
-        import heater_gatt
         lvl = detail.get("level") \
             if isinstance(detail, dict) else None
-        res = gatt_guarded(
-            lambda: heater_gatt.run_command(action, lvl))
+        res = gatt_session("command", action, lvl)
         if res is None:
             res = {"before": None, "after": None,
                    "sent": [], "confirmed": False,
-                   "error": "gatt_timeout"}
+                   "error": "gatt_failed"}
         res["action"] = action
         if res.get("error"):
             for k, v in snap.items():

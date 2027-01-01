@@ -71,13 +71,72 @@ def restart_listener():
         return False
 
 
-def write_status(state, sil, restarts, failed):
+def memory_view():
+    """(mem_available_pct, dbus_rss_mb) for the system
+    bus daemon, Nones where unreadable. The night of
+    2026-12-31 the daemon reached ~1.1 GB (over half
+    the Pi's RAM, still growing) on queued signal
+    traffic for dead GATT-session connections, and
+    nobody's instruments watched memory at all - Chad
+    saw it in the app before the house did. This view
+    exists so that never repeats. Report-only: the
+    cure for a swollen bus is a human-gated act, so
+    the watchdog flags and never touches it."""
+    avail_pct = None
     try:
-        json.dump({
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                info[k] = int(v.split()[0])
+        if info.get("MemTotal") and "MemAvailable" in info:
+            avail_pct = round(
+                100.0 * info["MemAvailable"]
+                / info["MemTotal"], 1)
+    except Exception:
+        pass
+    dbus_mb = None
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid,
+                          "rb") as f:
+                    cmd = f.read().replace(b"\0", b" ")
+                if b"dbus-daemon" not in cmd \
+                        or b"--system" not in cmd:
+                    continue
+                with open("/proc/%s/status" % pid) as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            dbus_mb = round(
+                                int(line.split()[1]) / 1024)
+                break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return avail_pct, dbus_mb
+
+
+def memory_pressure(avail_pct, dbus_mb):
+    return (avail_pct is not None and avail_pct < 20.0) \
+        or (dbus_mb is not None and dbus_mb > 400)
+
+
+def write_status(state, sil, restarts, failed, mem=None):
+    try:
+        row = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "state": state, "silence_s": sil,
             "restarts": restarts, "failed_cures": failed,
-        }, open(STATUS, "w"), indent=1)
+        }
+        if mem is not None:
+            row["mem_available_pct"] = mem[0]
+            row["dbus_rss_mb"] = mem[1]
+            row["memory_pressure"] = memory_pressure(*mem)
+        json.dump(row, open(STATUS, "w"), indent=1)
     except Exception:
         pass
 
@@ -105,9 +164,22 @@ def main():
     failed = 0
     last_restart = 0.0
     backoff_until = 0.0
+    mem_pressure = False
     while True:
         try:
             now = time.time()
+            mem = memory_view()
+            mp = memory_pressure(*mem)
+            if mp and not mem_pressure:
+                log("MEMORY PRESSURE: MemAvailable %s%%, "
+                    "dbus-daemon RSS %s MB - flagging for "
+                    "a human; the watchdog does not touch "
+                    "the bus" % (mem[0], mem[1]))
+            elif mem_pressure and not mp:
+                log("memory pressure cleared "
+                    "(MemAvailable %s%%, dbus %s MB)"
+                    % (mem[0], mem[1]))
+            mem_pressure = mp
             verdict, sil = evaluate()
             if verdict == "wedged" and now >= backoff_until:
                 if now - last_restart >= COOLDOWN_S:
@@ -131,13 +203,13 @@ def main():
                             last_restart = now
                         else:
                             log("restart command failed")
-                write_status("wedged", sil, restarts, failed)
+                write_status("wedged", sil, restarts, failed, mem)
             elif verdict == "hearing":
                 if last_restart and failed:
                     failed = 0  # a cure landed after all
-                write_status("hearing", sil, restarts, failed)
+                write_status("hearing", sil, restarts, failed, mem)
             else:
-                write_status(verdict, sil, restarts, failed)
+                write_status(verdict, sil, restarts, failed, mem)
         except Exception as e:
             log("watchdog error: %r" % (e,))
         time.sleep(CHECK_S)
