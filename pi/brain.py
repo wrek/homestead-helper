@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Homestead Pi brain - phase 2: SHADOW.
+"""Homestead Pi brain - the automatic heater controller.
 
 Safety batch inheritance (2026-12-30, the owner's
 authorization, Everyman items 1-2): this brain's
@@ -144,6 +144,17 @@ CUT_MARGIN_F = 3.0
 # remaining jobs: the outright cut above it
 # and the start law's floor references.
 HOLD_DEADBAND_F = 1.0
+# Chad's ruling, 2026-12-31 20:49: "my phone should
+# only override for an hour max. the PI is the
+# controller. It needs to be on AUTO." A phone's
+# manual act holds the controller for at most one
+# hour from the act itself; on expiry the hold
+# releases and AUTO resumes on its own. (The
+# 15-minute phone window runs inside this hour:
+# window first, then the hold, then AUTO.) A hand
+# at the unit's own panel is not a phone act and
+# keeps the standing precedence.
+PHONE_HOLD_MAX_MS = 3_600_000
 CATCHUP_HIGH_DEFICIT_F = 4.0
 CATCHUP_MID_DEFICIT_F = 2.0
 CATCHUP_EC_MINUTES = 15
@@ -1156,6 +1167,48 @@ def resolve_truth(inv, now):
     return None, {"src": None}
 
 
+def phone_hold_expired(hold, now_ms):
+    """True when a PHONE manual hold has outlived
+    Chad's one-hour cap (2026-12-31). The clock runs
+    from the act (step_ms), never from this brain's
+    bookkeeping (since_ms is only the fallback for a
+    hold that carries no step). Non-phone holds -
+    a hand at the panel - are not capped here."""
+    if not hold:
+        return False
+    if not str(hold.get("by") or "").startswith("phone"):
+        return False
+    step = hold.get("step_ms") or hold.get("since_ms") or 0
+    return bool(step) and (now_ms - step) > PHONE_HOLD_MAX_MS
+
+
+def gatt_guarded(fn, timeout_s=45):
+    """Run a heater_gatt call under a hard wall-clock
+    bound. The 2026-12-31 stall: cycle() blocked for
+    over four hours inside a GATT call against a
+    wedged Bluetooth adapter - asyncio's own timeout
+    never fired below the dbus layer, the process
+    stayed alive, and no cycle_error could be logged
+    because the loop never returned. A guarded call
+    that times out returns None and the cycle moves
+    on; the wedged worker thread is abandoned, not
+    awaited. Callers treat None as a failed call,
+    which is what a wedged radio is."""
+    import concurrent.futures
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        return ex.submit(fn).result(timeout=timeout_s)
+    except Exception:
+        try:
+            log_row({"event": "gatt_timeout",
+                     "call": getattr(fn, "__name__", "?")})
+        except Exception:
+            pass
+        return None
+    finally:
+        ex.shutdown(wait=False)
+
+
 def phone_window_update(st, lease, now):
     """Chad's temporary-window law (2026-12-31): "Whenever
     I set the temperature with the phone that is to be
@@ -1332,6 +1385,9 @@ def cycle(st):
             (lease or {}).get("last_step_epoch") or 0) * 1000
         lby = (lease or {}).get("last_step_by") or ""
         if lby.startswith("phone") and lstep_ms and \
+                lstep_ms > int(
+                    st.get("manual_hold_expired_step_ms")
+                    or 0) and \
                 (not hold or
                  lstep_ms > hold.get("step_ms", 0)):
             hold = {"step_ms": lstep_ms, "by": lby,
@@ -1351,6 +1407,23 @@ def cycle(st):
             st.pop("manual_hold", None)
             log_row({"event": "manual_hold_released_policy"})
             hold = None
+    if hold and phone_hold_expired(hold, now):
+        # Chad's one-hour cap: the phone's override
+        # ends, the step is marked consumed so the
+        # derivation above cannot re-hold from the
+        # same act, and this very cycle goes on to
+        # govern on AUTO. A NEWER phone act is a new
+        # override with its own hour.
+        st["manual_hold_expired_step_ms"] = \
+            hold.get("step_ms") or 0
+        log_row({"event": "manual_hold_expired",
+                 "by": hold.get("by"),
+                 "step_ms": hold.get("step_ms"),
+                 "age_s": int((now - (
+                     hold.get("step_ms")
+                     or hold.get("since_ms") or now)) / 1000)})
+        st.pop("manual_hold", None)
+        hold = None
     manual_hold_active = bool(hold) and designated == "self"
     stance_shown = stance
     if designated == "other" and not failover:
@@ -1451,7 +1524,7 @@ def cycle(st):
         LAST_POLL_MS = now
         try:
             import heater_gatt
-            res = heater_gatt.poll_only()
+            res = gatt_guarded(heater_gatt.poll_only)
             ok = bool(res and res.get("confirmed"))
             polled = res.get("before") if ok else None
         except Exception:
@@ -1476,7 +1549,7 @@ def cycle(st):
         LAST_POLL_MS = now
         try:
             import heater_gatt
-            res = heater_gatt.poll_only()
+            res = gatt_guarded(heater_gatt.poll_only)
             ok = bool(res and res.get("confirmed"))
             polled = res.get("before") if ok else None
         except Exception:
@@ -1662,7 +1735,12 @@ def cycle(st):
         import heater_gatt
         lvl = detail.get("level") \
             if isinstance(detail, dict) else None
-        res = heater_gatt.run_command(action, lvl)
+        res = gatt_guarded(
+            lambda: heater_gatt.run_command(action, lvl))
+        if res is None:
+            res = {"before": None, "after": None,
+                   "sent": [], "confirmed": False,
+                   "error": "gatt_timeout"}
         res["action"] = action
         if res.get("error"):
             for k, v in snap.items():
@@ -1764,7 +1842,7 @@ def cycle(st):
 def main():
     os.makedirs(STATE_DIR, exist_ok=True)
     st = load_state()
-    log_row({"event": "brain_started", "mode": "shadow"})
+    log_row({"event": "brain_started", "mode": "auto"})
     while True:
         try:
             cycle(st)
