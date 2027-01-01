@@ -107,6 +107,18 @@ STALE_TRUTH_MS = 600_000
 BATTERY_TRUTH_OFFSET_F = 5.0
 NUDGE_MIN_MS = 300_000
 EXPECT_STALE_MS = 900_000
+# Heater-view freshness (2027-01-01): decide() freezes
+# when the view is older than HV_FRESH_MS. The master's
+# self-poll must therefore ALWAYS land before the view
+# dies: trigger age + one cycle of slack < the fresh
+# line. The night of 2026-12-31 the trigger was 180 s
+# with a 240 s minimum interval - a constants mismatch
+# that guaranteed one blind (frozen) cycle in every
+# poll gap: 162 stale_heater_freeze decisions between
+# 21:38 and 08:36 while the cabin held its band.
+HV_FRESH_MS = 180_000
+POLL_TRIGGER_AGE_S = 90
+POLL_MIN_INTERVAL_MS = 120_000
 ABSENT_MS = 900_000
 BAND_HALF_F = 2.0
 # Chad's ruling (2026-12-30, after the 77-degree
@@ -709,6 +721,36 @@ def decide(st, pol, hv, truth, lease, now):
                     {"fault": fault})
         return ("error_wait", "none", {"fault": fault})
 
+    # The author law (2027-01-01, Prime's tasking after
+    # the 06:36 false hand): before any private baseline
+    # is judged, the shared record is asked WHO authored
+    # the standing state. A step a house controller
+    # recorded (the Pi, the desktop, a phone brain, a
+    # phone-app command) whose setpoint is the standing
+    # setpoint ACCOUNTS for the state - it is the
+    # thermostat working, never a hand. And when the
+    # record's last step is newer than this brain's own
+    # last command, the record's setpoint replaces the
+    # private baseline as the thing judged against: a
+    # stale baseline (the phone's was a 9 left over from
+    # the previous day's failover) is not evidence.
+    acct_by = (lease or {}).get("last_step_by") or ""
+    house_authored = acct_by in ("pi", "katana",
+                                 "phone-app") or \
+        acct_by.startswith("phone:")
+    acct_setp = (lease or {}).get("last_setpoint")
+    accounted = bool(
+        house_authored and hv
+        and hv["setpoint"] is not None
+        and acct_setp is not None
+        and hv["setpoint"] == acct_setp)
+    record_newer = bool(
+        lease
+        and (lease.get("last_step_epoch") or 0) * 1000
+        > st.get("last_cmd_ms", 0))
+    eff_last_set = acct_setp if record_newer \
+        else st.get("last_cmd_setpoint")
+
     suspended = st.get("suspended", False)
     if not suspended:
         if st.get("rebaseline"):
@@ -739,14 +781,15 @@ def decide(st, pol, hv, truth, lease, now):
         running = bool(hv and hv["running"])
         setp = hv["setpoint"] if hv else None
         if grace and last_power == "off" and running and \
-                (foreign_step or expect_stale):
+                (foreign_step or expect_stale or accounted):
             st["last_cmd_power"] = "on"
             if setp is not None:
                 st["last_cmd_setpoint"] = setp
             st["last_cmd_ms"] = now
             st["last_confirmed_ms"] = now
             return ("adopt_observe", "none",
-                    {"via": "foreign_step" if foreign_step
+                    {"via": "accounted" if accounted
+                     else "foreign_step" if foreign_step
                      else "stale_record"})
         if grace and last_power == "off" and running:
             st["suspended"] = True
@@ -756,21 +799,27 @@ def decide(st, pol, hv, truth, lease, now):
         if grace and last_power == "on" and running and \
                 last_set is not None and setp is not None \
                 and setp != last_set and \
-                (foreign_step or expect_stale):
+                (foreign_step or expect_stale or accounted):
             st["last_cmd_setpoint"] = setp
             st["last_cmd_ms"] = now
             st["last_confirmed_ms"] = now
             return ("adopt_observe", "none",
-                    {"via": "foreign_step" if foreign_step
+                    {"via": "accounted" if accounted
+                     else "foreign_step" if foreign_step
                      else "stale_record"})
         if grace and last_power == "on" and running and \
-                last_set is not None and setp is not None \
-                and setp != last_set:
+                eff_last_set is not None \
+                and setp is not None \
+                and setp != eff_last_set:
             st["suspended"] = True
             st["suspended_ms"] = now
             return ("manual_suspend", "none",
                     {"reason": "setpoint_unaccounted",
-                     "expected": last_set, "seen": setp})
+                     "expected": eff_last_set,
+                     "seen": setp,
+                     "record_by": acct_by,
+                     "record_setpoint": acct_setp,
+                     "record_newer": record_newer})
         if last_power == "" and running and setp is not None:
             st["last_cmd_setpoint"] = setp
             st["last_cmd_power"] = "on"
@@ -785,6 +834,11 @@ def decide(st, pol, hv, truth, lease, now):
         if matches:
             st["last_confirmed_ms"] = now
     if st.get("suspended"):
+        if accounted:
+            st["suspended"] = False
+            st["rebaseline"] = True
+            return ("suspend_lifted_accounted", "none",
+                    {"by": acct_by})
         # Release road (the phone's v3.59 law): a policy
         # row newer than the suspension releases, and the
         # resumed brain re-baselines.
@@ -800,7 +854,7 @@ def decide(st, pol, hv, truth, lease, now):
     truth_f = truth[0]
 
     if hv is None or (hv["age_s"] is not None
-                      and hv["age_s"] * 1000 > 180_000):
+                      and hv["age_s"] * 1000 > HV_FRESH_MS):
         return ("stale_heater_freeze", "none", {})
 
     if hv["off"] and st.get("pending_restart"):
@@ -1374,7 +1428,7 @@ def cycle(st):
         lease = seen
     hv = heater_view(feed.get("heater") if feed else None, now)
     if OWN_HV["view"] is not None and \
-            now - OWN_HV["ms"] <= 180_000:
+            now - OWN_HV["ms"] <= HV_FRESH_MS:
         own_age = (now - OWN_HV["ms"]) // 1000
         if hv is None or hv.get("age_s") is None or \
                 own_age <= hv["age_s"]:
@@ -1574,14 +1628,16 @@ def cycle(st):
     # freshest view, and posts the state row, so a
     # dark poller or a quiet night can no longer
     # starve the master into governing blind or
-    # freezing on a corpse. At most one poll per
-    # four minutes; a failed poll changes nothing.
+    # freezing on a corpse. The cadence honors the
+    # freshness invariant (see HV_FRESH_MS): a poll
+    # lands well before the view can die. A failed
+    # poll changes nothing.
     global LAST_POLL_MS
     if designated == "self" and not st.get("suspended") \
             and not phone_window \
             and (hv is None or hv.get("age_s") is None
-                 or hv["age_s"] > 180) \
-            and now - LAST_POLL_MS >= 240_000:
+                 or hv["age_s"] > POLL_TRIGGER_AGE_S) \
+            and now - LAST_POLL_MS >= POLL_MIN_INTERVAL_MS:
         LAST_POLL_MS = now
         try:
             res = gatt_session("poll")
