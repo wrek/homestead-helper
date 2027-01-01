@@ -1182,6 +1182,22 @@ def phone_hold_expired(hold, now_ms):
     return bool(step) and (now_ms - step) > PHONE_HOLD_MAX_MS
 
 
+def is_manual_step(by):
+    """True only for a step authored by a person's
+    manual command. The lease's last_step_by carries
+    the author honestly: a manual command posts as
+    "phone-app" (the app's manual road), while a
+    phone BRAIN's automatic steps post as
+    "phone:<id>" - the same author the heater-control
+    log shows as src "phone-brain". Only the manual
+    author engages the manual hold. (First seen
+    2026-12-31: the Pi stood in manual_hold all day
+    honoring a phone brain's automatic band_nudges
+    as if they were Chad's hand - while Chad, in his
+    21:04 correction, had asserted nothing.)"""
+    return by == "phone-app"
+
+
 def gatt_guarded(fn, timeout_s=45):
     """Run a heater_gatt call under a hard wall-clock
     bound. The 2026-12-31 stall: cycle() blocked for
@@ -1384,7 +1400,7 @@ def cycle(st):
         lstep_ms = int(
             (lease or {}).get("last_step_epoch") or 0) * 1000
         lby = (lease or {}).get("last_step_by") or ""
-        if lby.startswith("phone") and lstep_ms and \
+        if is_manual_step(lby) and lstep_ms and \
                 lstep_ms > int(
                     st.get("manual_hold_expired_step_ms")
                     or 0) and \
@@ -1400,6 +1416,15 @@ def cycle(st):
     elif hold:
         st.pop("manual_hold", None)
         log_row({"event": "manual_hold_cleared_designation"})
+        hold = None
+    if hold and not is_manual_step(hold.get("by")):
+        # A hold inherited from the old derivation,
+        # authored by a phone brain's automatic step:
+        # it was never a manual act, so it never held.
+        log_row({"event": "manual_hold_released_brain_step",
+                 "by": hold.get("by"),
+                 "step_ms": hold.get("step_ms")})
+        st.pop("manual_hold", None)
         hold = None
     if hold:
         pol_ms = iso_to_ms(pol.get("policy_ts"))
