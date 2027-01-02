@@ -1768,9 +1768,55 @@ def cycle(st):
         else:
             st.pop("suspect_sig", None)
             st.pop("suspect_since_ms", None)
+            if detail.get("reason") == "setpoint_unaccounted":
+                # 1.2.14: a setpoint drift the master's
+                # own polls have confirmed stable for the
+                # full suspect window RE-BASELINES instead
+                # of benching the designated master. On
+                # 2027-01-01 the phone (fossil failover,
+                # pre-v3.89) stepped the unit without
+                # writing the lease; the Pi could not
+                # attribute it, suspended at 09:06, and sat
+                # benched for 23 hours while the accidental
+                # governor kept the cabin warm. Chad's
+                # accounting law (2026-12-28): when
+                # attribution is impossible, adopt-and-
+                # observe, never block. The standing state
+                # is adopted as the baseline, the drift is
+                # logged loud, and governance continues.
+                # The suspend residue keeps only the power
+                # contradiction (unit running when every
+                # record says off), which still suspends
+                # above.
+                seen = detail.get("seen")
+                if seen is not None:
+                    st["last_cmd_setpoint"] = seen
+                st["last_cmd_power"] = "on"
+                st["last_cmd_ms"] = now
+                st["last_confirmed_ms"] = now
+                st["suspended"] = False
+                st.pop("suspended_ms", None)
+                detail = dict(detail)
+                detail["suspect_age_s"] = (now - first) // 1000
+                label = "rebaseline_drift"
     elif label != "suspect_unaccounted":
         st.pop("suspect_sig", None)
         st.pop("suspect_since_ms", None)
+    # A suspension that still stands is never silent
+    # (1.2.14): the 2027-01-01 benching sat in the log
+    # for 23 hours with nothing raising its voice. While
+    # the label stands "suspended", an alert event lands
+    # every 30 minutes once the suspension is 15 minutes
+    # old, until it lifts.
+    if label == "suspended":
+        sus_ms = st.get("suspended_ms", 0)
+        if sus_ms and now - sus_ms > 900_000 and \
+                now - st.get("suspend_alert_ms", 0) \
+                > 1_800_000:
+            st["suspend_alert_ms"] = now
+            log_row({"event": "master_suspended_alert",
+                     "suspended_age_s":
+                         (now - sus_ms) // 1000})
     eff = eff_decide(load_effectiveness(),
                      truth[0] if truth else None,
                      st.get("ff_outdoor_f"), hv, pol)

@@ -24,6 +24,7 @@ import sys
 import time
 
 SIGHTINGS = "/var/log/homestead-pi/sightings.jsonl"
+INVENTORY = "/var/log/homestead-pi/inventory.json"
 LOG = "/var/log/homestead-pi/watchdog.log"
 STATUS = "/var/log/homestead-pi/watchdog-status.json"
 SILENCE_S = 300          # five silent minutes = wedged
@@ -51,6 +52,34 @@ def silence_s():
         return None  # no file at all: the caller's problem
 
 
+def deaf_s():
+    """Seconds since the listener last DECODED a device
+    (1.2.14). The sightings file also carries the
+    listener's own event rows (scan_started, radio care),
+    whose writes kept the file - and the old mtime signal
+    - fresh through the morning of 2027-01-02 while the
+    adapter wedge left the inventory EMPTY and the cabin
+    without truth for 53 minutes: the watchdog reported
+    "hearing" throughout. The inventory is the listener's
+    decoded-device list, rewritten on its own cadence; an
+    empty or stale inventory is deafness, whatever the
+    event file says. Returns (deaf_seconds, devices)."""
+    try:
+        with open(INVENTORY) as f:
+            inv = json.load(f)
+        devices = len(inv.get("devices") or [])
+        written = inv.get("written_epoch")
+        if written is None:
+            written = os.path.getmtime(INVENTORY)
+        age = time.time() - written
+        if devices > 0:
+            return 0.0, devices
+        return max(age, 0.0), devices
+    except Exception:
+        sil = silence_s()
+        return (sil if sil is not None else 1e9), -1
+
+
 def listener_active():
     try:
         out = subprocess.run(
@@ -69,6 +98,25 @@ def restart_listener():
         return r.returncode == 0
     except Exception:
         return False
+
+
+def restart_bluetooth_and_listener():
+    """The second rung (1.2.14): on 2027-01-02 a listener
+    restart alone did NOT cure the wedge - the adapter
+    itself had wedged below both services (the brain's
+    GATT polls failed too) - and a bluetooth restart plus
+    a listener restart restored hearing within a minute.
+    When a listener restart has already failed once, the
+    next cure climbs a rung."""
+    ok = True
+    try:
+        r = subprocess.run(
+            ["systemctl", "restart", "bluetooth"],
+            capture_output=True, text=True, timeout=60)
+        ok = r.returncode == 0
+    except Exception:
+        ok = False
+    return restart_listener() and ok
 
 
 def memory_view():
@@ -142,10 +190,10 @@ def write_status(state, sil, restarts, failed, mem=None):
 
 
 def evaluate():
-    """One decision, no action: (verdict, silence)."""
-    sil = silence_s()
-    if sil is None:
-        return "no_sightings_file", None
+    """One decision, no action: (verdict, silence).
+    Silence is now DECODED silence (see deaf_s): the
+    seconds since the listener last held a device."""
+    sil, _devices = deaf_s()
     if sil <= SILENCE_S:
         return "hearing", sil
     if not listener_active():
@@ -196,9 +244,19 @@ def main():
                         backoff_until = now + BACKOFF_S
                         failed = 0
                     else:
-                        log("SILENCE %.0fs with the listener "
-                            "active - restarting it" % sil)
-                        if restart_listener():
+                        if failed >= 1:
+                            log("SILENCE %.0fs; a listener "
+                                "restart already failed - "
+                                "restarting bluetooth and "
+                                "the listener" % sil)
+                            cured = \
+                                restart_bluetooth_and_listener()
+                        else:
+                            log("SILENCE %.0fs with the "
+                                "listener active - restarting "
+                                "it" % sil)
+                            cured = restart_listener()
+                        if cured:
                             restarts += 1
                             last_restart = now
                         else:
